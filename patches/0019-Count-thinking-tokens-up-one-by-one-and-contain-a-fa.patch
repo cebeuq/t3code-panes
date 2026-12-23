@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:40:44 -0800
+Subject: [PATCH 19/19] Count thinking tokens up one by one, and contain a
+ failing readout
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/chat/ChatComposer.tsx |  13 +-
+ apps/web/src/components/chat/ToolTime.tsx     | 125 +++++++++++-------
+ .../src/components/chat/thoughtTokens.test.ts |  11 +-
+ apps/web/src/components/chat/thoughtTokens.ts |  11 +-
+ .../src/components/sidebar/SidebarChrome.tsx  |   5 +-
+ scripts/scenarios/token-speed.e2e.ts          |   4 +-
+ 6 files changed, 103 insertions(+), 66 deletions(-)
+
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 1eaa5544c8e..45c11d85e63 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1,6 +1,7 @@
+ import { copySnapshot } from "./copySnapshot";
+ import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
+ import { voiceMessageDuration } from "@t3tools/shared/speech";
++import { RenderErrorBoundary } from "../RenderErrorBoundary";
+ import { recordingFile } from "../files/voiceWaveform";
+ import { VoiceInputSetup } from "./VoiceInputSetup";
+ import { useComposerTypingGuard } from "./useComposerTypingGuard";
+@@ -5325,11 +5326,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                     {composerControls}
+                   </div>
+                   {activeThreadId && !isComposerPrimaryActionsCompact ? (
+-                    <TokenSpeedMeter
++                    <RenderErrorBoundary
+                       key={`speed:${environmentId}:${activeThreadId}`}
+-                      threadRef={scopeThreadRef(environmentId, activeThreadId)}
+-                      running={phase === "running" && !draftRunsLocally}
+-                    />
++                      fallback={null}
++                    >
++                      <TokenSpeedMeter
++                        threadRef={scopeThreadRef(environmentId, activeThreadId)}
++                        running={phase === "running" && !draftRunsLocally}
++                      />
++                    </RenderErrorBoundary>
+                   ) : null}
+                   <ComposerFooterPrimaryActions
+                     // Stop state belongs to one thread; the composer stays mounted across threads.
+diff --git a/apps/web/src/components/chat/ToolTime.tsx b/apps/web/src/components/chat/ToolTime.tsx
+index 46da3325288..bbd111704a4 100644
+--- a/apps/web/src/components/chat/ToolTime.tsx
++++ b/apps/web/src/components/chat/ToolTime.tsx
+@@ -1,19 +1,19 @@
+ import { durationClock, toServerClock } from "@t3tools/client-runtime/clock";
+ import { formatLiveDuration } from "@t3tools/shared/orchestrationTimingCopy";
+ import { useGT, useMessages } from "gt-react";
+-import { use } from "react";
++import { use, useRef } from "react";
+ 
+ import { useFormattingLocale } from "~/i18n/I18nProvider";
+-import { formatContextWindowTokens } from "~/lib/contextWindow";
+ import { tickTextContent } from "~/lib/tickTextContent";
+ import type { WorkLogEntry } from "../../session-logic";
+ import { useQuietThreadProjection } from "../../state/entities";
+ import {
+   countedThoughtTokens,
+-  roundThoughtTokens,
++  nextTokenCount,
+   timedThoughtTokens,
+   writtenThoughtTokens,
+ } from "./thoughtTokens";
++import { RenderErrorBoundary } from "../RenderErrorBoundary";
+ import { TimelineRowCtx } from "./timelineRowContext";
+ import { formatToolDuration, toolTiming } from "./toolTiming";
+ 
+@@ -73,18 +73,25 @@ function useThreadStructure() {
+   return useQuietThreadProjection(turnItemSource ? null : threadRef)?.projection ?? null;
+ }
+ 
+-/** Roughly how many tokens the model wrote while thinking, counting up while it still does. */
+-export function ThoughtTokens({
+-  thoughts,
+-  group,
+-}: {
++interface ThoughtTokensProps {
+   thoughts: ReadonlyArray<WorkLogEntry>;
+   group?: ReadonlyArray<WorkLogEntry> | undefined;
+-}) {
+-  const gt = useGT();
+-  const locale = useFormattingLocale();
++}
++
++/** Roughly how many tokens the model wrote while thinking, counting up while it still does. */
++export function ThoughtTokens(props: ThoughtTokensProps) {
++  return (
++    // An estimate is never worth the whole window.
++    <RenderErrorBoundary fallback={null}>
++      <ThoughtTokenSum {...props} />
++    </RenderErrorBoundary>
++  );
++}
++
++function ThoughtTokenSum({ thoughts, group }: ThoughtTokensProps) {
+   const structure = useThreadStructure();
+   let tokens = 0;
++  let live = false;
+   let running: { startedAtMs: number; driver: string | undefined } | null = null;
+   for (const thought of thoughts) {
+     const item = thought.projectedItem?.item;
+@@ -93,30 +100,21 @@ export function ThoughtTokens({
+     const counted =
+       turn && structure ? countedThoughtTokens(turn, structure.turnItems)?.get(item.id) : undefined;
+     const driver = item.nativeItemRef?.driver ?? turn?.nativeTurnRef?.driver;
+-    const written = counted ?? writtenThoughtTokens(driver, item);
+-    if (written !== null) {
+-      tokens += written;
+-      continue;
+-    }
+     const timing = toolTiming(thought, group ?? thoughts);
+-    if (timing === null) continue;
+-    if (timing.durationMs === null) running = { startedAtMs: timing.startedAtMs, driver };
+-    else tokens += timedThoughtTokens(driver, timing.durationMs);
++    if (timing?.durationMs === null) live = true;
++    const written = counted ?? writtenThoughtTokens(driver, item);
++    if (written !== null) tokens += written;
++    else if (timing?.durationMs === null) running = { startedAtMs: timing.startedAtMs, driver };
++    else if (timing) tokens += timedThoughtTokens(driver, timing.durationMs);
+   }
+-  if (running)
+-    return (
+-      <RunningThoughtTokens
+-        startedAtMs={running.startedAtMs}
+-        driver={running.driver}
+-        before={tokens}
+-      />
+-    );
+-  if (tokens === 0) return null;
+-  const count = formatContextWindowTokens(roundThoughtTokens(tokens), locale);
++  if (!live && tokens === 0) return null;
+   return (
+-    <span data-thought-tokens="" className={className}>
+-      {gt`~${{ count }} tokens`}
+-    </span>
++    <TokenCount
++      tokens={tokens}
++      live={live}
++      startedAtMs={running?.startedAtMs}
++      driver={running?.driver}
++    />
+   );
+ }
+ 
+@@ -124,41 +122,66 @@ export function ThoughtTokens({
+ export function LiveThinkingTokens({ startedAtMs }: { startedAtMs: number }) {
+   const structure = useThreadStructure();
+   return (
+-    <RunningThoughtTokens
++    <TokenCount
++      tokens={0}
++      live
+       startedAtMs={startedAtMs}
+       driver={structure?.providerTurns.at(-1)?.nativeTurnRef?.driver}
+-      before={0}
+     />
+   );
+ }
+ 
+-function RunningThoughtTokens({
++function TokenCount({
++  tokens,
++  live,
+   startedAtMs,
+   driver,
+-  before,
+ }: {
+-  startedAtMs: number;
++  tokens: number;
++  live: boolean;
++  /** Set while only the time says how much a thought has written. */
++  startedAtMs: number | undefined;
+   driver: string | undefined;
+-  before: number;
+ }) {
+   const gt = useGT();
+   const locale = useFormattingLocale();
+   const { activeThreadEnvironmentId } = use(TimelineRowCtx);
++  const shownRef = useRef<number | null>(null);
++  const label = gt`~${{ count: "#" }} tokens`;
+   return (
+     <span
+-      // A screen reader would otherwise read the row again on every tick.
+-      aria-hidden
+-      data-thought-tokens="running"
+-      ref={tickTextContent(
+-        (nowMs) => {
+-          const thinkingMs = toServerClock(activeThreadEnvironmentId, nowMs) - startedAtMs;
+-          const tokens = before + timedThoughtTokens(driver, thinkingMs);
+-          const count = formatContextWindowTokens(roundThoughtTokens(tokens), locale);
+-          return gt`~${{ count }} tokens`;
+-        },
+-        true,
+-        durationClock(startedAtMs - toServerClock(activeThreadEnvironmentId, 0)),
+-      )}
++      // A screen reader would otherwise read the row again on every number.
++      aria-hidden={live || undefined}
++      data-thought-tokens={live ? "running" : ""}
++      // Written straight to the page, so counting never renders the timeline around it.
++      ref={(node) => {
++        if (!node) return;
++        const numbers = new Intl.NumberFormat(locale);
++        const target = () =>
++          startedAtMs === undefined
++            ? tokens
++            : tokens +
++              timedThoughtTokens(
++                driver,
++                toServerClock(activeThreadEnvironmentId, Date.now()) - startedAtMs,
++              );
++        let frame = 0;
++        const count = () => {
++          const goal = target();
++          const last = shownRef.current;
++          const shown =
++            last === null || (!live && goal < last)
++              ? Math.max(1, Math.round(goal))
++              : nextTokenCount(last, goal);
++          if (shown !== last || !node.textContent)
++            node.textContent = label.replace("#", numbers.format(shown));
++          shownRef.current = shown;
++          if (startedAtMs !== undefined || shown < Math.round(goal))
++            frame = requestAnimationFrame(count);
++        };
++        count();
++        return () => cancelAnimationFrame(frame);
++      }}
+       className={className}
+     />
+   );
+diff --git a/apps/web/src/components/chat/thoughtTokens.test.ts b/apps/web/src/components/chat/thoughtTokens.test.ts
+index 562833af4bf..8c3e9c4dcb1 100644
+--- a/apps/web/src/components/chat/thoughtTokens.test.ts
++++ b/apps/web/src/components/chat/thoughtTokens.test.ts
+@@ -4,7 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
+ 
+ import {
+   countedThoughtTokens,
+-  roundThoughtTokens,
++  nextTokenCount,
+   timedThoughtTokens,
+   writtenThoughtTokens,
+ } from "./thoughtTokens";
+@@ -58,10 +58,11 @@ describe("thought tokens", () => {
+     expect(timedThoughtTokens("codex", 2_700)).toBeCloseTo(190);
+   });
+ 
+-  it("never counts down while a thought starts, and rounds to tens", () => {
++  it("counts up one by one, and faster only when far behind", () => {
+     expect(timedThoughtTokens("claudeAgent", 0)).toBe(timedThoughtTokens("claudeAgent", 800));
+-    expect(roundThoughtTokens(0.2)).toBe(1);
+-    expect(roundThoughtTokens(47.6)).toBe(48);
+-    expect(roundThoughtTokens(1_234)).toBe(1_230);
++    expect(nextTokenCount(3_200, 3_200.9)).toBe(3_201);
++    expect(nextTokenCount(3_200, 3_320)).toBe(3_201);
++    expect(nextTokenCount(3_200, 3_100)).toBe(3_200);
++    expect(nextTokenCount(0, 1_200)).toBe(10);
+   });
+ });
+diff --git a/apps/web/src/components/chat/thoughtTokens.ts b/apps/web/src/components/chat/thoughtTokens.ts
+index 2515a4e6765..3fd039c4ea9 100644
+--- a/apps/web/src/components/chat/thoughtTokens.ts
++++ b/apps/web/src/components/chat/thoughtTokens.ts
+@@ -101,6 +101,11 @@ function shareCountedTokens(
+   return new Map(estimates.map(([id, tokens]) => [id, tokens * scale]));
+ }
+ 
+-/** Tens are as fine as an estimate gets, and keep a running number calm. */
+-export const roundThoughtTokens = (tokens: number) =>
+-  tokens < 100 ? Math.max(1, Math.round(tokens)) : Math.round(tokens / 10) * 10;
++/** A count this far behind takes bigger steps, or it would never catch up. */
++const COUNT_LAG = 120;
++
++/** The number to show in the next frame: one more, until it reaches the target. */
++export function nextTokenCount(shown: number, target: number): number {
++  const missing = Math.round(target) - shown;
++  return missing <= 0 ? shown : shown + Math.ceil(missing / COUNT_LAG);
++}
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+index dc470d9a41d..e208c9fe799 100644
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -5,6 +5,7 @@ import { memo } from "react";
+ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+ 
+ import { useAtomValue } from "@effect/atom-react";
++import { RenderErrorBoundary } from "../RenderErrorBoundary";
+ import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
+ import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
+ import { shortcutLabelForCommand } from "../../keybindings";
+@@ -344,7 +345,9 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter({
+         <SidebarProviderUpdatePill />
+         <SidebarUpdateArchitectureWarning />
+       </div>
+-      <SidebarComputers />
++      <RenderErrorBoundary fallback={null}>
++        <SidebarComputers />
++      </RenderErrorBoundary>
+       <div className={cn(isElectron && "drag-region")}>
+         <SidebarUtilityMenu />
+       </div>
+diff --git a/scripts/scenarios/token-speed.e2e.ts b/scripts/scenarios/token-speed.e2e.ts
+index dcd9cf97ca4..f76784cf82d 100644
+--- a/scripts/scenarios/token-speed.e2e.ts
++++ b/scripts/scenarios/token-speed.e2e.ts
+@@ -61,7 +61,7 @@ test(
+         ))
+           if (/\d/.test(time.textContent))
+             seen.add(
+-              `${time.previousElementSibling?.textContent} ${time.dataset.toolTime ?? time.textContent.replace(/[\d.]+k?/, "N")}`,
++              `${time.previousElementSibling?.textContent} ${time.dataset.toolTime ?? time.textContent.replace(/[\d,]+/, "N")}`,
+             );
+         document.body.dataset.timedSteps = [...seen].join("\n");
+       }).observe(document.querySelector("[data-split-active]")!, {
+@@ -127,7 +127,7 @@ test(
+     // Thinking says how much was written, not how long it took.
+     await expect(
+       browser.locator("[data-split-active] [data-thought-tokens]").first(),
+-    ).toContainText(/^~[\d.]+k? tokens$/);
++    ).toContainText(/^~[\d,]+ tokens$/);
+     await app.screenshot("tool-times-finished");
+     await expect(
+       browser.locator("[data-split-pane]:not([data-split-active]) [data-token-speed]"),
