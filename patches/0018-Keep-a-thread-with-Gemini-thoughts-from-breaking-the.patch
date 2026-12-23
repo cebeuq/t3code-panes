@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:34:25 -0800
+Subject: [PATCH 18/18] Keep a thread with Gemini thoughts from breaking the
+ window
+
+A thread's structure holds no text, so counting a Gemini thought by its text there threw.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/components/chat/thoughtTokens.test.ts  | 18 +++++++-----------
+ apps/web/src/components/chat/thoughtTokens.ts  | 13 ++++---------
+ 2 files changed, 11 insertions(+), 20 deletions(-)
+
+diff --git a/apps/web/src/components/chat/thoughtTokens.test.ts b/apps/web/src/components/chat/thoughtTokens.test.ts
+index 41934f63e90..562833af4bf 100644
+--- a/apps/web/src/components/chat/thoughtTokens.test.ts
++++ b/apps/web/src/components/chat/thoughtTokens.test.ts
+@@ -17,14 +17,14 @@ const turn = (driver: string, reasoningTokens: number | undefined, end: number |
+     nativeTurnRef: { driver },
+     turnTokenUsage: { reasoningTokens },
+   }) as unknown as ThreadStructure["providerTurns"][number];
+-const item = (id: string, type: string, from: number, to: number | null, text = "") =>
++// As in the app, a thread's structure has no text.
++const item = (id: string, type: string, from: number, to: number | null) =>
+   ({
+     id,
+     type,
+     providerTurnId: "turn",
+     startedAt: at(from),
+     completedAt: to === null ? null : at(to),
+-    text,
+   }) as unknown as ThreadStructure["turnItems"][number];
+ 
+ describe("thought tokens", () => {
+@@ -38,14 +38,10 @@ describe("thought tokens", () => {
+     expect(counts.get("long")).toBeCloseTo(800);
+   });
+ 
+-  it("goes by Gemini's text, whatever ran while the thought stayed open", () => {
+-    const counts = countedThoughtTokens(turn("antigravity", 900), [
+-      item("one", "reasoning", 0, 50, "x".repeat(400)),
+-      item("tool", "command_execution", 1, 49),
+-      item("two", "reasoning", 50, 51, "x".repeat(200)),
+-    ])!;
+-    expect(counts.get("one")).toBeCloseTo(600);
+-    expect(counts.get("two")).toBeCloseTo(300);
++  it("goes by Gemini's text", () => {
++    expect(countedThoughtTokens(turn("antigravity", 900), [item("one", "reasoning", 0, 50)])).toBe(
++      null,
++    );
+     expect(writtenThoughtTokens("antigravity", { text: "x".repeat(400) })).toBeCloseTo(570);
+     // A preview of a longer thought does not say how long it was.
+     expect(
+@@ -54,7 +50,7 @@ describe("thought tokens", () => {
+   });
+ 
+   it("does not give a thought the total of a turn that hid most of its thinking", () => {
+-    const thought = [item("one", "reasoning", 0, 2.7, "Planning")];
++    const thought = [item("one", "reasoning", 0, 2.7)];
+     expect(countedThoughtTokens(turn("codex", 9_000), thought)).toBeNull();
+     expect(countedThoughtTokens(turn("codex", undefined), thought)).toBeNull();
+     expect(countedThoughtTokens(turn("codex", 200, null), thought)).toBeNull();
+diff --git a/apps/web/src/components/chat/thoughtTokens.ts b/apps/web/src/components/chat/thoughtTokens.ts
+index 83c02b60bcf..2515a4e6765 100644
+--- a/apps/web/src/components/chat/thoughtTokens.ts
++++ b/apps/web/src/components/chat/thoughtTokens.ts
+@@ -1,5 +1,4 @@
+ import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
+-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+ import * as DateTime from "effect/DateTime";
+ 
+ import { GEMINI_THINKING_RATIO } from "./tokenSpeed.logic";
+@@ -88,18 +87,14 @@ function shareCountedTokens(
+   items: readonly Item[],
+ ): ReadonlyMap<string, number> | null {
+   const total = turn.turnTokenUsage?.reasoningTokens;
+-  if (!total || !turn.completedAt) return null;
++  const driver = turn.nativeTurnRef?.driver;
++  // Other providers' thoughts go by their text, which a thread's structure does not hold.
++  if (!total || !turn.completedAt || !driver || !TIMED_DRIVERS.has(driver)) return null;
+   const turnEnd = DateTime.toEpochMillis(turn.completedAt);
+   const own = items.filter((item) => item.providerTurnId === turn.id);
+   const estimates = own.flatMap((item): Array<readonly [string, number]> => {
+     if (item.type !== "reasoning") return [];
+-    const driver = turn.nativeTurnRef?.driver;
+-    // The structure's type leaves text out because it moves while it streams. This turn is over.
+-    const written = writtenThoughtTokens(
+-      driver,
+-      item as Extract<OrchestrationV2TurnItem, { type: "reasoning" }>,
+-    );
+-    return [[item.id, written ?? timedThoughtTokens(driver, thinkingMs(item, own, turnEnd))]];
++    return [[item.id, timedThoughtTokens(driver, thinkingMs(item, own, turnEnd))]];
+   });
+   const scale = total / estimates.reduce((sum, [, tokens]) => sum + tokens, 0);
+   if (!(scale <= MAX_SCALE)) return null;

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cebeuq <144513033+cebeuq@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 16:49:13 -0800
-Subject: [PATCH 05/17] Keep a thread in its sidebar group after its panel
+Subject: [PATCH 05/18] Keep a thread in its sidebar group after its panel
  closes
 
 Groups now have their own members: threads with an open panel and those without.
