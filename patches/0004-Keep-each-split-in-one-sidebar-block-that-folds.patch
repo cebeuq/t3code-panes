@@ -1,0 +1,660 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:57:12 -0800
+Subject: [PATCH 04/17] Keep each split in one sidebar block that folds
+
+A split with a pinned thread lists whole under Pinned, as thread groups do.
+Its header folds it into one row with every title and the most urgent status.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.tsx           | 103 ++++++++++++++----
+ .../components/sidebar/SidebarSplitBlock.tsx  |  95 ++++++++++++++++
+ .../components/sidebar/SidebarSplitHeader.tsx |  36 ++++++
+ .../components/sidebar/SidebarThreadGroup.tsx |   2 +-
+ .../components/sidebar/SidebarThreadRow.tsx   |  26 ++++-
+ .../src/components/sidebar/splitLinks.test.ts |  10 +-
+ apps/web/src/components/sidebar/splitLinks.ts |  42 ++++++-
+ apps/web/src/splitWorkspace.ts                |  21 ++++
+ scripts/scenarios/split-groups.e2e.ts         |  55 +++++++++-
+ 9 files changed, 360 insertions(+), 30 deletions(-)
+ create mode 100644 apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+ create mode 100644 apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 51984514433..447addbe4a0 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -159,8 +159,10 @@ import {
+   useSplitWorkspacePreference,
+   useSplitLinksSnapshot,
+   useSplitPaneKeys,
++  useCollapsedSplitGroups,
+ } from "../splitWorkspace";
+-import { clusterSplitLinks, readSplitLinks, splitRowLinks } from "./sidebar/splitLinks";
++import { readSplitLinks, sectionSplitLinks, splitRowLinks } from "./sidebar/splitLinks";
++import { SidebarSplitBlock } from "./sidebar/SidebarSplitBlock";
+ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+ import { useLocalStorage } from "../hooks/useLocalStorage";
+ import {
+@@ -622,14 +624,15 @@ function useSidebarThreads(input: {
+ 
+   const { workingThreads, snoozedThreads, settledThreads } = partition;
+   // Linked split threads list together. T3's own groups and project folders keep their order.
+-  const keepTogether = (list: readonly EnvironmentThreadShell[]) =>
++  const { pinned: pinnedThreads, active: activeThreads } =
+     folderGroups === null
+-      ? clusterSplitLinks(list, input.splitLinks, (thread) =>
+-          thread.group ? null : threadShellKey(thread),
++      ? sectionSplitLinks(
++          partition.pinnedThreads,
++          partition.activeThreads,
++          input.splitLinks,
++          splitLinkKey,
+         )
+-      : list;
+-  const pinnedThreads = keepTogether(partition.pinnedThreads);
+-  const activeThreads = keepTogether(partition.activeThreads);
++      : { pinned: partition.pinnedThreads, active: partition.activeThreads };
+   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
+   const olderSettledShelf = useOlderSettledShelf({
+     scopes: resolveOlderSettledScopes({
+@@ -765,6 +768,10 @@ function useSidebarThreads(input: {
+   };
+ }
+ 
++/** A thread in one of T3's own groups lists there, not with its split. */
++const splitLinkKey = (thread: EnvironmentThreadShell) =>
++  thread.group ? null : threadShellKey(thread);
++
+ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+   const {
+     threads,
+@@ -1550,7 +1557,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+   });
+ 
+-  const splitRowLinkByKey = splitRowLinks([pinnedKeys, activeKeys], splitLinks);
++  const splitRowLinkByKey = splitRowLinks(
++    [pinnedThreads.map(splitLinkKey), activeThreads.map(splitLinkKey)],
++    splitLinks,
++  );
++  const [collapsedSplitIds, toggleSplitGroupNow] = useCollapsedSplitGroups();
++  const toggleSplitGroup = useStableCallback(toggleSplitGroupNow);
++  // Project folders order their own rows, so a split has no header there.
++  const splitHeaderOf = (threadKey: string) => {
++    const link = splitRowLinkByKey.get(threadKey);
++    return link && link.box.length > 1 && projectFolders === null ? link : undefined;
++  };
++  const isInCollapsedSplit = (threadKey: string) => {
++    const link = splitHeaderOf(threadKey);
++    return link !== undefined && collapsedSplitIds.includes(link.groupId);
++  };
+   const setThreadGroups = useSetThreadGroups();
+   const { outlines, groupOutlines, groupOutlinesByGroup, toggleGroup, orderedThreadKeys } =
+     useSidebarOutlines({
+@@ -1562,7 +1583,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         ["settled", settledShelfExpanded ? renderedSettledThreads : []],
+       ],
+       routeKey: routeRowThreadKey,
+-      threadKeys: allOrderedThreadKeys,
++      // As in a collapsed group, the open thread keeps its place for finding the one after it.
++      threadKeys: allOrderedThreadKeys.filter(
++        (key) => key === routeRowThreadKey || !isInCollapsedSplit(key),
++      ),
+       settledThreads,
+       loadedThreads: threads,
+     });
+@@ -2529,7 +2553,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       list.flatMap((thread): SidebarListItem[] => {
+         const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+         const outline = outlines.get(key);
+-        if (!outline) return [{ kind: "thread", key, section }];
++        if (!outline) {
++          // The first row of a collapsed split draws the whole block.
++          const hidden = isInCollapsedSplit(key) && splitHeaderOf(key)!.position !== "first";
++          return [{ kind: "thread", key, section, ...(hidden ? { hidden: true as const } : {}) }];
++        }
+         const group = outline.group.id;
+         return [
+           ...(outline.members[0] === thread
+@@ -2594,8 +2622,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         : item.section +
+           ":" +
+           item.key +
+-          (item.kind === "thread" && item.group
+-            ? ":" + item.group + (item.hidden ? ":hidden" : "")
++          (item.kind === "thread"
++            ? (item.group ? ":" + item.group : "") + (item.hidden ? ":hidden" : "")
+             : item.kind === "group" && item.collapsed
+               ? ":collapsed"
+               : ""),
+@@ -2685,15 +2713,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   });
+   const draggedKey = dragState?.activeKey;
+   const dragActivationY = dragState?.activationY;
++  // Unpinned threads that list under Pinned with their split hold no place there. Ordering around
++  // them would pin them.
++  const holdsNoPinnedPlace = (key: string) =>
++    splitRowLinkByKey.has(key) && threadByKey.get(key)?.pinnedAt == null;
+   // What dropping the dragged row on `overId` does. Null when the drop changes nothing.
+   const planDrop = (activeKey: string, overId: string) => {
+-    const target = resolveSidebarDropTarget(sidebarListItems, activeKey, overId);
+-    if (target === null) return null;
++    const resolved = resolveSidebarDropTarget(sidebarListItems, activeKey, overId);
++    if (resolved === null) return null;
++    if (
++      resolved.section === "pinned" &&
++      sectionByThreadKey.get(activeKey) === "pinned" &&
++      holdsNoPinnedPlace(activeKey) &&
++      resolved.pinnedOrder.every((key, index) => key === pinnedKeys[index])
++    )
++      return null;
++    const placed = (keys: readonly string[]) =>
++      keys.filter((key) => key === activeKey || !holdsNoPinnedPlace(key));
++    const pinnedPlaces = placed(pinnedKeys);
++    const target = { ...resolved, pinnedOrder: placed(resolved.pinnedOrder) };
+     const outline = groupOutlines.get(activeKey);
+     if (outline) {
+       const pinned = target.section === "pinned";
+       const order = pinned ? target.pinnedOrder : target.activeOrder;
+-      const current = pinned ? pinnedKeys : activeKeys;
++      const current = pinned ? pinnedPlaces : activeKeys;
+       if (order.every((key, index) => key === current[index])) return null;
+       // Unpinned members of a pinned group follow its pinned members and hold no place of their own.
+       const members = outline.members.filter((member) => !pinned || member.pinnedAt != null);
+@@ -2734,7 +2777,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       activeSettled: thread.settledOverride === "settled",
+       supportsSettlement: serverConfigs.has(thread.environmentId),
+       target,
+-      pinnedOrder: pinnedKeys,
++      pinnedOrder: pinnedPlaces,
+       pinnedKeysById,
+       reorderableKeys,
+       activeOrder: activeKeys,
+@@ -2762,7 +2805,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       // No plan also means the order could not be written. Only a drop that keeps the order and
+       // leaves the group's first place alone can change the group with no key write.
+       const order = target.section === "pinned" ? target.pinnedOrder : target.activeOrder;
+-      const current = target.section === "pinned" ? pinnedKeys : activeKeys;
++      const current = target.section === "pinned" ? pinnedPlaces : activeKeys;
+       if (
+         group === undefined ||
+         target.section !== source ||
+@@ -4169,6 +4212,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                       const isCard =
+                         section === "active" || section === "pinned" || section === "working";
+                       const outline = outlines.get(threadKey);
++                      const splitHeader = splitHeaderOf(threadKey);
+                       const rowVariant = outline
+                         ? "outline"
+                         : folderRow
+@@ -4207,6 +4251,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           splitColor={splitRowLinkByKey.get(threadKey)?.color}
+                           splitPosition={splitRowLinkByKey.get(threadKey)?.position}
+                           splitShown={splitRowLinkByKey.get(threadKey)?.shown}
++                          splitHeaderGroupId={
++                            splitHeader?.position === "first" ? splitHeader.groupId : undefined
++                          }
++                          splitCount={splitHeader?.box.length}
++                          onSplitToggle={toggleSplitGroup}
+                           layout={rowLayout}
+                           section={section}
+                           navigationParent={
+@@ -4395,8 +4444,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                       if (item.kind === "thread") {
+                         // Folders draw active rows in their own place below.
+                         if (projectFolders !== null && item.section === "active") continue;
+-                        if (!item.hidden)
+-                          items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
++                        if (item.hidden) continue;
++                        const split = splitHeaderOf(item.key);
++                        if (split && isInCollapsedSplit(item.key)) {
++                          items.push(
++                            <SidebarSplitBlock
++                              key={`split:${split.groupId}`}
++                              groupId={split.groupId}
++                              sortableId={item.key}
++                              contextDrag={isContextDrag}
++                              members={split.box.map((key) => threadByKey.get(key)!)}
++                              colors={split.box.map((key) => splitRowLinkByKey.get(key)!.color)}
++                              shown={split.shown}
++                              onToggle={toggleSplitGroup}
++                            />,
++                          );
++                          continue;
++                        }
++                        items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
+                         continue;
+                       }
+                       if (projectFolders !== null && item.marker === "active-placeholder") {
+diff --git a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+new file mode 100644
+index 00000000000..4495b9f2f0f
+--- /dev/null
++++ b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+@@ -0,0 +1,95 @@
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import { useSortable } from "@dnd-kit/sortable";
++import { CSS } from "@dnd-kit/utilities";
++import { useGT } from "gt-react";
++import { ChevronDownIcon } from "lucide-react";
++import type { ReactNode } from "react";
++
++import { cn } from "~/lib/utils";
++import { useUiStateStore } from "../../uiStateStore";
++import { animateSidebarLayoutChanges } from "../Sidebar.logic";
++import { SPLIT_HEADER_CLASS_NAME } from "./SidebarSplitHeader";
++import { resolveHeadingStatus } from "./SidebarThreadGroup";
++import {
++  resolveThreadStatusPresentation,
++  SIDEBAR_SORTABLE_DRAG_DISABLED,
++  TopStatusIcon,
++} from "./SidebarThreadRow";
++
++/** A collapsed split group: one row that names its threads and shows the most urgent status. */
++export function SidebarSplitBlock(props: {
++  groupId: string;
++  /** The group's first row, whose place in the list this takes. */
++  sortableId: string;
++  contextDrag: boolean;
++  members: readonly EnvironmentThreadShell[];
++  colors: readonly string[];
++  shown: boolean;
++  onToggle: (groupId: string) => void;
++}): ReactNode {
++  const gt = useGT();
++  const { setNodeRef, transform, transition } = useSortable({
++    id: props.sortableId,
++    disabled: SIDEBAR_SORTABLE_DRAG_DISABLED,
++    animateLayoutChanges: animateSidebarLayoutChanges,
++  });
++  const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
++  const heading = resolveHeadingStatus(props.members, localLastVisitedAtById);
++  const status = heading ? resolveThreadStatusPresentation(gt, { ...heading, woke: false }) : null;
++  const titles = props.members.map((member) => member.title.trim() || gt`Thread`).join(", ");
++  return (
++    <li
++      ref={setNodeRef}
++      data-thread-item={props.sortableId}
++      data-split-block={props.groupId}
++      className={cn(
++        "relative mb-1 shrink-0 list-none rounded-lg border p-0.5",
++        props.shown
++          ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
++          : "border-sidebar-foreground/15 bg-sidebar-foreground/3",
++      )}
++      style={{
++        transform: props.contextDrag ? undefined : CSS.Translate.toString(transform),
++        transition,
++        visibility: transform?.scaleY === 0 ? "hidden" : undefined,
++      }}
++    >
++      <span
++        aria-hidden
++        className="pointer-events-none absolute inset-y-1.5 start-0.5 z-20 flex w-1 flex-col gap-0.5"
++      >
++        {props.colors.map((color) => (
++          <span key={color} className="flex-1 rounded-full" style={{ background: color }} />
++        ))}
++      </span>
++      <button
++        type="button"
++        data-sidebar-row={`split:${props.groupId}`}
++        aria-expanded={false}
++        onClick={() => props.onToggle(props.groupId)}
++        className={cn(
++          SPLIT_HEADER_CLASS_NAME,
++          "min-h-11 py-1.5 text-sm font-medium",
++          props.shown
++            ? "text-sidebar-foreground"
++            : "text-sidebar-foreground/75 hover:text-sidebar-foreground",
++        )}
++      >
++        <ChevronDownIcon className="size-3 shrink-0 -rotate-90 text-icon-muted" />
++        <span className="line-clamp-2 min-w-0 flex-1">{titles}</span>
++        {status ? (
++          <span className="shrink-0">
++            <TopStatusIcon
++              icon={status.icon}
++              className={status.icon === "waiting" ? "text-info-foreground" : status.className}
++            />
++            <span className="sr-only">{status.label}</span>
++          </span>
++        ) : null}
++        <span className="shrink-0 text-xs font-normal text-secondary-label tabular-nums">
++          {props.members.length}
++        </span>
++      </button>
++    </li>
++  );
++}
+diff --git a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+new file mode 100644
+index 00000000000..05906ea4f2c
+--- /dev/null
++++ b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+@@ -0,0 +1,36 @@
++import { useGT } from "gt-react";
++import { ChevronDownIcon } from "lucide-react";
++
++import { cn } from "~/lib/utils";
++
++export const SPLIT_HEADER_CLASS_NAME =
++  "flex w-full cursor-pointer items-center gap-2 rounded-md ps-2.5 pe-2.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
++
++/** The line above a split group's rows. It draws inside the first row, so the two move together. */
++export function SidebarSplitHeader(props: {
++  groupId: string;
++  count: number;
++  hidden: boolean;
++  onToggle: (groupId: string) => void;
++}) {
++  const gt = useGT();
++  return (
++    <button
++      type="button"
++      data-sidebar-row={`split:${props.groupId}`}
++      aria-expanded
++      onClick={() => props.onToggle(props.groupId)}
++      // The row around it starts a thread drag.
++      onPointerDown={(event) => event.stopPropagation()}
++      className={cn(
++        SPLIT_HEADER_CLASS_NAME,
++        "h-7 text-xs font-medium text-sidebar-muted-foreground hover:text-sidebar-foreground",
++        props.hidden && "invisible",
++      )}
++    >
++      <ChevronDownIcon className="size-3 shrink-0 text-icon-muted" />
++      <span className="min-w-0 flex-1 truncate">{gt`Split`}</span>
++      <span className="font-normal tabular-nums">{props.count}</span>
++    </button>
++  );
++}
+diff --git a/apps/web/src/components/sidebar/SidebarThreadGroup.tsx b/apps/web/src/components/sidebar/SidebarThreadGroup.tsx
+index 3eedd6dc624..6d85a70cb7a 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadGroup.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadGroup.tsx
+@@ -100,7 +100,7 @@ const HEADING_STATUS_RANK: Partial<Record<ThreadListStatus, number>> = {
+ const UNREAD_DONE_RANK = 6;
+ 
+ /** The status of the member whose row status is most urgent, or null when none has one. */
+-function resolveHeadingStatus(
++export function resolveHeadingStatus(
+   members: readonly Thread[],
+   localLastVisitedAtById: Readonly<Record<string, string>>,
+ ) {
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index ce008933775..79d53a7fdcc 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -172,6 +172,7 @@ import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
+ import { observeVisibleAnimation } from "~/lib/visibleAnimation";
+ import { useThreadHasUnsentDraft } from "../../composerDraftStore";
+ import type { SplitRowPosition } from "./splitLinks";
++import { SidebarSplitHeader } from "./SidebarSplitHeader";
+ import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
+ 
+ // The fields thread rows show. Provider status pushes refresh `checkedAt`,
+@@ -899,6 +900,10 @@ type SidebarThreadRowProps = {
+   splitPosition?: SplitRowPosition | undefined;
+   /** The split group is on screen. */
+   splitShown?: boolean | undefined;
++  /** The first row of a box carries its header: the group, and how many rows the box has. */
++  splitHeaderGroupId?: string | undefined;
++  splitCount?: number | undefined;
++  onSplitToggle?: ((groupId: string) => void) | undefined;
+   layout: SidebarRowLayout;
+   navigationParent?: string | undefined;
+   /** Read by the list motion, which fades a row that moves into or out of Working. */
+@@ -2201,12 +2206,29 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           ),
+       )}
+       data-split-link={splitPosition}
+-      style={{ ...sortableRootProps.style, containIntrinsicSize: `auto ${cardHeight}` }}
++      style={{
++        ...sortableRootProps.style,
++        containIntrinsicSize: `auto ${
++          props.splitHeaderGroupId ? `calc(${cardHeight} + 1.75rem)` : cardHeight
++        }`,
++      }}
+     >
++      {props.splitHeaderGroupId && props.onSplitToggle ? (
++        <SidebarSplitHeader
++          groupId={props.splitHeaderGroupId}
++          count={props.splitCount ?? 0}
++          // Keeps its room while the row is dragged, so the list does not jump.
++          hidden={splitPosition === undefined}
++          onToggle={props.onSplitToggle}
++        />
++      ) : null}
+       {splitPosition ? (
+         <span
+           aria-hidden
+-          className="pointer-events-none absolute inset-y-1.5 start-0.5 z-20 w-1 rounded-full bg-(--split-color)"
++          className={cn(
++            "pointer-events-none absolute bottom-1.5 start-0.5 z-20 w-1 rounded-full bg-(--split-color)",
++            props.splitHeaderGroupId ? "top-8.5" : "top-1.5",
++          )}
+           style={{ "--split-color": props.splitColor } as CSSProperties}
+         />
+       ) : null}
+diff --git a/apps/web/src/components/sidebar/splitLinks.test.ts b/apps/web/src/components/sidebar/splitLinks.test.ts
+index 044ff62b9d2..ac2b5a9bdcd 100644
+--- a/apps/web/src/components/sidebar/splitLinks.test.ts
++++ b/apps/web/src/components/sidebar/splitLinks.test.ts
+@@ -1,7 +1,7 @@
+ import { describe, expect, it } from "vite-plus/test";
+ 
+ import type { SplitLink } from "../../splitWorkspace";
+-import { clusterSplitLinks, splitRowLinks } from "./splitLinks";
++import { clusterSplitLinks, sectionSplitLinks, splitRowLinks } from "./splitLinks";
+ 
+ const link = (groupId: string, keys: readonly string[], shown = false): SplitLink => ({
+   groupId,
+@@ -22,6 +22,12 @@ describe("split links", () => {
+     ]);
+   });
+ 
++  it("lists a whole group under Pinned when one of its threads is pinned", () => {
++    const links = [link("one", ["a", "p", "b"]), link("two", ["c", "d"])];
++    const sections = sectionSplitLinks(["q", "p"], ["b", "d", "x", "a", "c"], links, (key) => key);
++    expect(sections).toEqual({ pinned: ["q", "a", "p", "b"], active: ["c", "d", "x"] });
++  });
++
+   it("draws one box per run of neighbours and keeps adjacent groups apart", () => {
+     const rows = splitRowLinks(
+       [["p"], ["a", "b", "c", "d", "e", "x"]],
+@@ -35,5 +41,7 @@ describe("split links", () => {
+       ["d", "first", false],
+       ["e", "last", false],
+     ]);
++    expect(rows.get("b")).toMatchObject({ groupId: "one", box: ["a", "b", "c"] });
++    expect(rows.get("p")?.box).toEqual(["p"]);
+   });
+ });
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index 5032f76c01a..15e5b68234e 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -6,6 +6,9 @@ import { type SplitLink, splitTargetKey } from "../../splitWorkspace";
+ export type SplitRowPosition = "only" | "first" | "middle" | "last";
+ 
+ export interface SplitRowLink {
++  readonly groupId: string;
++  /** Every row of this box, from its first. */
++  readonly box: readonly string[];
+   readonly color: string;
+   readonly position: SplitRowPosition;
+   readonly shown: boolean;
+@@ -48,9 +51,33 @@ export function clusterSplitLinks<T>(
+   });
+ }
+ 
++/** Splits the list so a group with a pinned thread is whole under Pinned, as T3's own groups are. */
++export function sectionSplitLinks<T>(
++  pinned: readonly T[],
++  active: readonly T[],
++  links: readonly SplitLink[],
++  keyOf: (item: T) => string | null,
++): { readonly pinned: readonly T[]; readonly active: readonly T[] } {
++  const pinnedKeys = new Set(pinned.map(keyOf));
++  const lifted = new Set<string | null>(
++    links
++      .filter((link) => link.members.some(({ key }) => pinnedKeys.has(key)))
++      .flatMap((link) => link.members.map(({ key }) => key)),
++  );
++  const isLifted = (item: T) => lifted.has(keyOf(item));
++  return {
++    pinned: clusterSplitLinks([...pinned, ...active.filter(isLifted)], links, keyOf),
++    active: clusterSplitLinks(
++      active.filter((item) => !isLifted(item)),
++      links,
++      keyOf,
++    ),
++  };
++}
++
+ /** How each listed thread of a group draws. A run of neighbours in one section shares one box. */
+ export function splitRowLinks(
+-  sections: ReadonlyArray<readonly string[]>,
++  sections: ReadonlyArray<ReadonlyArray<string | null>>,
+   links: readonly SplitLink[],
+ ): ReadonlyMap<string, SplitRowLink> {
+   const linkByKey = new Map(
+@@ -59,14 +86,19 @@ export function splitRowLinks(
+   const rows = new Map<string, SplitRowLink>();
+   if (links.length === 0) return rows;
+   for (const keys of sections) {
++    let box: string[] = [];
+     for (const [index, key] of keys.entries()) {
+-      const own = linkByKey.get(key);
+-      if (!own) continue;
+-      const joins = (other: string | undefined) =>
+-        other !== undefined && linkByKey.get(other)?.link === own.link;
++      const own = key === null ? undefined : linkByKey.get(key);
++      if (key === null || !own) continue;
++      const joins = (other: string | null | undefined) =>
++        other != null && linkByKey.get(other)?.link === own.link;
+       const above = joins(keys[index - 1]);
+       const below = joins(keys[index + 1]);
++      if (!above) box = [];
++      box.push(key);
+       rows.set(key, {
++        groupId: own.link.groupId,
++        box,
+         color: splitColorCss(own.member.color),
+         position: above ? (below ? "middle" : "last") : below ? "first" : "only",
+         shown: own.link.shown,
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index 407f0dc61f6..bdd10bfd7c1 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -279,6 +279,27 @@ function subscribeSplitGroups(listener: () => void) {
+   };
+ }
+ 
++const collapsedStorageKey = "t3code:split-workspace-collapsed:v1";
++const collapsedSchema = Schema.Array(Schema.String);
++const NONE_COLLAPSED: readonly string[] = [];
++const MAX_COLLAPSED = 200;
++
++/** The split groups drawn as one row in the sidebar, and a toggle for one of them. */
++export function useCollapsedSplitGroups() {
++  const [collapsed, setCollapsed] = useLocalStorage(
++    collapsedStorageKey,
++    NONE_COLLAPSED,
++    collapsedSchema,
++  );
++  const toggle = (groupId: string) =>
++    setCollapsed((ids) =>
++      ids.includes(groupId)
++        ? ids.filter((id) => id !== groupId)
++        : [...ids, groupId].slice(-MAX_COLLAPSED),
++    );
++  return [collapsed, toggle] as const;
++}
++
+ /** The saved groups as JSON, so the snapshot stays stable while only sizes or focus change. */
+ export function useSplitLinksSnapshot(): string {
+   return useSyncExternalStore(subscribeSplitGroups, () => {
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index cf8887c1217..b705068ddc0 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -24,7 +24,7 @@ test(
+ 
+     const panels = browser.locator("[data-split-pane]:not([hidden])");
+     const row = (threadId: string) => browser.locator(`[data-sidebar-row$=":${threadId}"]`);
+-    const chooseFromMenu = async (threadId: string, item: string) => {
++    const chooseFromMenu = async (threadId: string, item: string | RegExp) => {
+       const selector = `[data-sidebar-row$=":${threadId}"]`;
+       await browser.locator(selector).waitFor();
+       await browser.evaluate((target) => {
+@@ -41,7 +41,11 @@ test(
+         );
+         return null;
+       }, selector);
+-      await screen.getByRole("menuitem", item, { exact: true }).click();
++      await (
++        typeof item === "string"
++          ? screen.getByRole("menuitem", item, { exact: true })
++          : screen.getByRole("menuitem", item)
++      ).click();
+       // The closing menu still takes the next click.
+       await expect(browser.locator('[role="menu"]')).toHaveCount(0);
+     };
+@@ -124,6 +128,53 @@ test(
+     expect(await titles()).toEqual(["Alpha", "Bravo"]);
+     expect(await boxes()).toEqual(linked);
+ 
++    // Pinning one thread takes its whole group along, in the same order.
++    await chooseFromMenu(bravo.threadId, /^Pin\b/);
++    await expect(browser.locator('[data-split-link][data-sidebar-section="pinned"]')).toHaveCount(
++      2,
++    );
++    expect((await boxes()).slice(0, 2)).toEqual([
++      [alpha.threadId, "first"],
++      [bravo.threadId, "last"],
++    ]);
++
++    // A group folds into one row, stays folded after a reload, and opens again.
++    const headers = browser.locator('[data-sidebar-row^="split:"]');
++    const folded = browser.locator("[data-split-block]");
++    await expect(headers).toHaveCount(2);
++    await app.screenshot("split-groups-pinned");
++    await headers.first().click();
++    await expect(folded).toHaveCount(1);
++    await expect(row(alpha.threadId)).toHaveCount(0);
++    await expect(row(bravo.threadId)).toHaveCount(0);
++    await expect(folded).toContainText("Alpha, Bravo");
++    await expect(panels).toHaveCount(2);
++    await browser.reload();
++    await expect(folded).toHaveCount(1);
++    await app.screenshot("split-groups-folded");
++
++    // A thread dropped above the folded group is pinned there. The group's unpinned thread is not.
++    const middle = (selector: string) =>
++      browser.evaluate((target) => {
++        const box = document.querySelector(target)!.getBoundingClientRect();
++        return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
++      }, selector);
++    const from = await middle(`[data-sidebar-row$=":${loner.threadId}"]`);
++    const to = await middle("[data-split-block]");
++    await browser.mouse.move(from.x, from.y);
++    await browser.mouse.down();
++    for (let step = 1; step <= 12; step += 1)
++      await browser.mouse.move(from.x, from.y + ((to.y - 30 - from.y) * step) / 12);
++    await browser.mouse.up();
++    await expect(
++      browser.locator(`[data-thread-item$=":${loner.threadId}"][data-sidebar-section="pinned"]`),
++    ).toHaveCount(1);
++    await expect(folded).toHaveCount(1);
++    await headers.first().click();
++    await expect(folded).toHaveCount(0);
++    await chooseFromMenu(alpha.threadId, /^Pin\b/);
++    await expect(row(bravo.threadId)).toBeVisible();
++
+     // Unlinking works for the group on screen and for one that is not.
+     await chooseFromMenu(delta.threadId, "Unlink from split");
+     await expect(browser.locator("[data-split-link]")).toHaveCount(2);

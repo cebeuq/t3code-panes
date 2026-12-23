@@ -1,0 +1,688 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:49:13 -0800
+Subject: [PATCH 05/17] Keep a thread in its sidebar group after its panel
+ closes
+
+Groups now have their own members: threads with an open panel and those without.
+Opening threads side by side still groups them, and only Ungroup takes one out.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/components/chat/SplitWorkspace.tsx    |  47 ++--
+ .../components/settings/LabsSettingsPanel.tsx |   2 +-
+ .../components/sidebar/SidebarSplitHeader.tsx |   2 +-
+ .../src/components/threadActionMenu.logic.ts  |   2 +-
+ apps/web/src/splitWorkspace.test.ts           |  62 ++++-
+ apps/web/src/splitWorkspace.ts                | 233 ++++++++++++++----
+ scripts/scenarios/split-groups.e2e.ts         |  28 ++-
+ 7 files changed, 304 insertions(+), 72 deletions(-)
+
+diff --git a/apps/web/src/components/chat/SplitWorkspace.tsx b/apps/web/src/components/chat/SplitWorkspace.tsx
+index 41efd1263ae..f8bb1890dc3 100644
+--- a/apps/web/src/components/chat/SplitWorkspace.tsx
++++ b/apps/web/src/components/chat/SplitWorkspace.tsx
+@@ -24,7 +24,7 @@ import {
+   layoutSplitTree,
+   MAX_SPLIT_PANES,
+   moveSplitPane,
+-  navigateSplitLayout,
++  joinSplitGroup,
+   navigateSplitWorkspace,
+   openSplitPane,
+   promoteSplitPane,
+@@ -32,6 +32,9 @@ import {
+   readSplitGroups,
+   readSplitLayout,
+   readSplitNewThreadPlacement,
++  removeSplitMember,
++  replaceSplitPane,
++  withoutSplitGroup,
+   rememberSplitNewThreadPlacement,
+   useSplitWorkspaceInactiveDim,
+   saveSplitLayout,
+@@ -271,13 +274,14 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+   const add = useStableCallback(
+     (incoming: ThreadRouteTarget, placement?: { paneId: string; edge: SplitEdge }) => {
+       if (!wide || background) return false;
+-      const current = latest.current;
++      const groups = readSplitGroups();
++      const current = joinSplitGroup(latest.current, incoming, resolveTarget, groups);
+       const next = openSplitPane(
+         current,
+         incoming,
+         resolveTarget,
+         placement,
+-        splitColorsOf(readSplitGroups()),
++        splitColorsOf(groups),
+       );
+       if (next === current) {
+         toastManager.add({ type: "info", title: gt`All workspace panels are in use` });
+@@ -324,10 +328,14 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+       finishNewThread("cancel");
+     }
+   }, [background, finishNewThread, routeKey, wide]);
+-  const close = useStableCallback((id: string, reason?: "unavailable" | "shortcut") => {
++  const close = useStableCallback((id: string, reason?: "unavailable" | "shortcut" | "ungroup") => {
+     const current = latest.current;
+-    const next = closeSplitPane(current, id);
+-    if (current === next) return;
++    const pane = current.panes.find((candidate) => candidate.id === id);
++    if (!pane) return;
++    const next =
++      reason === "ungroup"
++        ? removeSplitMember(current, splitTargetKey(pane.target))
++        : closeSplitPane(current, id);
+     updateLayout(next);
+     if (current.active !== id) return;
+     setMaximized(null);
+@@ -354,11 +362,19 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+   });
+   const detach = useStableCallback((event: Event) => {
+     const key = (event as CustomEvent<string>).detail;
+-    const { panes } = latest.current;
+-    const pane = panes.find((candidate) => splitTargetKey(resolveTarget(candidate.target)) === key);
+-    if (!pane || panes.length < 2 || background) return;
+-    event.preventDefault();
+-    close(pane.id);
++    const current = latest.current;
++    const pane = current.panes.find(
++      (candidate) => splitTargetKey(resolveTarget(candidate.target)) === key,
++    );
++    if (background) return;
++    if (pane && current.panes.length > 1) {
++      event.preventDefault();
++      close(pane.id, "ungroup");
++      return;
++    }
++    // The sidebar drops it from the saved group. What is on screen has to follow.
++    const next = pane ? withoutSplitGroup(current) : removeSplitMember(current, key);
++    if (next !== current) updateLayout(next);
+   });
+   const maximize = useStableCallback((id: string) => {
+     activate(id);
+@@ -453,9 +469,12 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+       activate(existing.id);
+       event.preventDefault();
+     } else if (placement === "center" && current.panes.some((pane) => pane.id === id)) {
+-      const next = navigateSplitLayout({ ...current, active: id }, incoming, resolveTarget);
+       requestedFocus.current = id;
+-      updateLayout(next);
++      // A panel by itself opens the thread as a click on its row does.
++      if (current.panes.length > 1)
++        updateLayout(
++          replaceSplitPane(current, id, incoming, resolveTarget, splitColorsOf(readSplitGroups())),
++        );
+       navigateToTarget(resolveTarget(incoming));
+       event.preventDefault();
+     } else if (placement !== "center" && add(incoming, { paneId: id, edge: placement })) {
+@@ -720,7 +739,7 @@ const WorkspacePane = memo(function WorkspacePane(props: {
+   const [findStore] = useState(createSplitFindStore);
+   const eligibleDropTarget = wide && !background && !hidden;
+   const unavailable = useStableCallback(() => onClose(pane.id, "unavailable"));
+-  const color = props.count > 1 && pane.color !== undefined ? splitColorCss(pane.color) : null;
++  const color = pane.color === undefined ? null : splitColorCss(pane.color);
+   const promoted = useStableCallback((ref: ScopedThreadRef) => onPromote(pane.id, ref));
+ 
+   return (
+diff --git a/apps/web/src/components/settings/LabsSettingsPanel.tsx b/apps/web/src/components/settings/LabsSettingsPanel.tsx
+index 80728825eb6..597f9b0833d 100644
+--- a/apps/web/src/components/settings/LabsSettingsPanel.tsx
++++ b/apps/web/src/components/settings/LabsSettingsPanel.tsx
+@@ -278,7 +278,7 @@ function SplitWorkspaceRow() {
+     <SettingsRow
+       {...searchableSetting("split-workspace")}
+       devicePreference
+-      description={gt`Show up to four threads side by side. Each set stays linked in the sidebar.`}
++      description={gt`Show up to four threads side by side. They stay grouped in the sidebar after a panel closes.`}
+       control={
+         <Switch checked={enabled} onCheckedChange={setEnabled} aria-label={gt`Split Workspace`} />
+       }
+diff --git a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+index 05906ea4f2c..09d14bcc148 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+@@ -29,7 +29,7 @@ export function SidebarSplitHeader(props: {
+       )}
+     >
+       <ChevronDownIcon className="size-3 shrink-0 text-icon-muted" />
+-      <span className="min-w-0 flex-1 truncate">{gt`Split`}</span>
++      <span className="min-w-0 flex-1 truncate">{gt`Group`}</span>
+       <span className="font-normal tabular-nums">{props.count}</span>
+     </button>
+   );
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index 80fa133b4dd..5d13dff5c98 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -475,7 +475,7 @@ export function buildSidebarThreadMenuItems(
+         ? [{ id: "open-to-side" as const, label: resolve(msg("Open to the side")) }]
+         : []),
+       ...(state.canSplitDetach
+-        ? [{ id: "split-detach" as const, label: resolve(msg("Unlink from split")) }]
++        ? [{ id: "split-detach" as const, label: resolve(msg("Ungroup")) }]
+         : []),
+     ],
+     status,
+diff --git a/apps/web/src/splitWorkspace.test.ts b/apps/web/src/splitWorkspace.test.ts
+index 71a585ebd74..ad8face4f2c 100644
+--- a/apps/web/src/splitWorkspace.test.ts
++++ b/apps/web/src/splitWorkspace.test.ts
+@@ -5,6 +5,7 @@ import { DraftId } from "./composerDraftStore";
+ import {
+   closeSplitPane,
+   emptySplitLayout,
++  joinSplitGroup,
+   layoutSplitTree,
+   moveSplitPane,
+   navigateSplitLayout,
+@@ -12,8 +13,11 @@ import {
+   openSplitPane,
+   promoteSplitPane,
+   recordSplitGroup,
++  removeSplitMember,
++  replaceSplitPane,
+   restoreSplitLayout,
+   type SplitLayout,
++  splitTargetKey,
+ } from "./splitWorkspace";
+ import { placeSplitTreePane, presetSplitTree, splitGeometry } from "./splitWorkspaceGeometry";
+ import type { ThreadRouteTarget } from "./threadRoutes";
+@@ -145,11 +149,59 @@ describe("split workspace", () => {
+     // A thread moves between groups, and a group left with one thread is gone.
+     groups = recordSplitGroup(groups, openSplitPane(two, server("a"), identity));
+     expect(groups.map(threads)).toEqual([["c", "d", "a"]]);
+-    // Closing the second-to-last panel ends the group on screen too.
+-    const closed = closeSplitPane(one, one.panes[0]!.id);
+-    expect(closed.groupId).toBeUndefined();
+-    expect(closed.panes[0]!.color).toBeUndefined();
+-    expect(recordSplitGroup([one], closed)).toEqual([]);
++  });
++
++  it("keeps a thread in its group after its panel closes, until it is ungrouped", () => {
++    const key = (id: string) => splitTargetKey(server(id));
++    const members = (layout: SplitLayout) =>
++      [...layout.panes, ...(layout.closed ?? [])].map(({ target }) => splitTargetKey(target));
++    let layout = navigateSplitLayout(emptySplitLayout, server("a"), identity);
++    for (const id of ["b", "c"]) layout = openSplitPane(layout, server(id), identity);
++    const color = layout.panes[2]!.color;
++    const closed = closeSplitPane(layout, layout.panes[2]!.id);
++    expect(closed.panes).toHaveLength(2);
++    expect(closed.closed).toEqual([{ target: server("c"), color }]);
++    let groups = recordSplitGroup([], restoreSplitLayout(closed));
++    expect(groups.map(members)).toEqual([["a", "b", "c"].map(key)]);
++
++    // It opens alone in its color, and the group's other panels are still there to go back to.
++    const alone = navigateSplitWorkspace(closed, server("c"), identity, groups);
++    expect(alone.panes).toMatchObject([{ target: server("c"), color }]);
++    expect(alone.groupId).toBeUndefined();
++    expect(recordSplitGroup(groups, alone)).toBe(groups);
++    expect(navigateSplitWorkspace(alone, server("b"), identity, groups).panes).toHaveLength(2);
++
++    // Opening a thread beside it stays in the group. So does a thread new to the group.
++    const beside = openSplitPane(
++      joinSplitGroup(alone, server("a"), identity, groups),
++      server("a"),
++      identity,
++    );
++    expect(beside.groupId).toBe(layout.groupId);
++    expect(members(beside)).toEqual(["c", "a", "b"].map(key));
++    const visitor = navigateSplitLayout(emptySplitLayout, server("x"), identity);
++    const joined = openSplitPane(
++      joinSplitGroup(visitor, server("a"), identity, groups),
++      server("a"),
++      identity,
++    );
++    expect(joined.groupId).toBe(layout.groupId);
++    expect(members(joined)).toEqual(["x", "a", "b", "c"].map(key));
++    expect(new Set([...joined.panes, ...joined.closed!].map((each) => each.color)).size).toBe(4);
++
++    // A replaced thread stays too, and every panel can close without ending the group.
++    const replaced = replaceSplitPane(closed, closed.panes[0]!.id, server("c"), identity);
++    expect(members(replaced)).toEqual(["c", "b", "a"].map(key));
++    const none = closed.panes.reduce((current, pane) => closeSplitPane(current, pane.id), closed);
++    groups = recordSplitGroup(groups, restoreSplitLayout(none));
++    expect(groups.map(members)).toEqual([["c", "a", "b"].map(key)]);
++
++    // Only ungrouping takes a thread out. One thread alone is no group.
++    const two = removeSplitMember(layout, key("b"));
++    expect(members(two)).toEqual(["a", "c"].map(key));
++    const one = removeSplitMember(two, key("c"));
++    expect(one.panes).toEqual([{ id: layout.panes[0]!.id, target: server("a") }]);
++    expect(recordSplitGroup(groups, one)).toEqual([]);
+   });
+ 
+   it("turns a layout saved before groups existed into one", () => {
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index bdd10bfd7c1..b607659058c 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -68,16 +68,21 @@ const targetSchema = Schema.Union([
+   }),
+   Schema.Struct({ kind: Schema.Literal("draft"), draftId: DraftId }),
+ ]);
++const colorSchema = Schema.Int.check(
++  Schema.isBetween({ minimum: 0, maximum: SPLIT_COLOR_COUNT - 1 }),
++);
+ const layoutSchema = Schema.Struct({
+-  /** Set while two or more threads share the layout, which makes it a saved group. */
++  /** The saved group this layout shows. A group has two or more threads, with open panels or not. */
+   groupId: Schema.optional(Schema.String),
++  /** The group's threads that have no open panel. Closing a panel puts its thread here. */
++  closed: Schema.optional(
++    Schema.Array(Schema.Struct({ target: targetSchema, color: colorSchema })),
++  ),
+   panes: Schema.Array(
+     Schema.Struct({
+       id: Schema.String,
+       target: targetSchema,
+-      color: Schema.optional(
+-        Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: SPLIT_COLOR_COUNT - 1 })),
+-      ),
++      color: Schema.optional(colorSchema),
+     }),
+   ),
+   active: Schema.NullOr(Schema.String),
+@@ -103,23 +108,37 @@ export function splitTargetKey(target: ThreadRouteTarget): string {
+   return target.kind === "draft" ? `draft:${target.draftId}` : scopedThreadKey(target.threadRef);
+ }
+ 
++type Resolve = (target: ThreadRouteTarget) => ThreadRouteTarget;
++const unresolved: Resolve = (target) => target;
++
++/** Every thread of the layout's group: the open panels in order, then the closed ones. */
++function splitMembers(layout: SplitLayout): readonly {
++  readonly target: ThreadRouteTarget;
++  readonly color?: number | undefined;
++}[] {
++  return [...layout.panes, ...(layout.closed ?? [])];
++}
++
++function findSplitMember(layout: SplitLayout, key: string, resolve: Resolve = unresolved) {
++  return splitMembers(layout).find(({ target }) => splitTargetKey(resolve(target)) === key);
++}
++
+ /**
+- * Two or more panes are a group with an id and a color each; one pane alone has neither. Returns the
++ * Two or more threads are a group with an id and a color each; one alone has no color. Returns the
+  * same layout when nothing changes.
+  */
+ export function withSplitGroup(
+   layout: SplitLayout,
+   usedColors: ReadonlySet<number> = new Set(),
+ ): SplitLayout {
+-  if (layout.panes.length < 2) {
+-    if (layout.groupId === undefined && layout.panes.every((pane) => pane.color === undefined))
+-      return layout;
+-    const { groupId: _groupId, ...rest } = layout;
++  if (splitMembers(layout).length < 2) {
++    if (!layout.closed && layout.panes.every((pane) => pane.color === undefined)) return layout;
++    const { closed: _closed, ...rest } = layout;
+     return { ...rest, panes: layout.panes.map(({ color: _color, ...pane }) => pane) };
+   }
+   if (layout.groupId !== undefined && layout.panes.every((pane) => pane.color !== undefined))
+     return layout;
+-  const taken = layout.panes.flatMap((pane) => pane.color ?? []);
++  const taken = splitMembers(layout).flatMap((member) => member.color ?? []);
+   return {
+     ...layout,
+     groupId: layout.groupId ?? randomUUID(),
+@@ -132,6 +151,14 @@ export function withSplitGroup(
+   };
+ }
+ 
++/** The layout without its group. One panel stays, so moving between single threads reuses it. */
++export function withoutSplitGroup(layout: SplitLayout): SplitLayout {
++  const [pane] = layout.panes;
++  return layout.panes.length === 1 && pane
++    ? { ...emptySplitLayout, panes: [{ id: pane.id, target: pane.target }], active: pane.id }
++    : emptySplitLayout;
++}
++
+ export function layoutSplitTree(layout: SplitLayout): SplitTree | null {
+   if (layout.tree) return layout.tree;
+   const ids = layout.panes.map((pane) => pane.id);
+@@ -173,12 +200,19 @@ export function restoreSplitLayout(layout: SplitLayout): SplitLayout {
+     targets.add(key);
+     return true;
+   });
+-  const { tree, ...stored } = layout;
++  const { tree, closed: savedClosed, ...stored } = layout;
++  const closed = savedClosed?.filter(({ target }) => {
++    const key = splitTargetKey(target);
++    if (targets.has(key)) return false;
++    targets.add(key);
++    return true;
++  });
+   const available = new Set(panes.map((pane) => pane.id));
+   const safeTree = tree ? restoreSplitTree(tree, available) : null;
+   return {
+     ...stored,
+     ...(safeTree && available.size === 0 ? { tree: safeTree } : {}),
++    ...(closed?.length ? { closed } : {}),
+     panes,
+     active: panes.find((pane) => pane.id === layout.active)?.id ?? panes[0]?.id ?? null,
+     columns: splitRatio(layout.columns),
+@@ -202,28 +236,42 @@ export function readSplitGroups(): readonly SplitLayout[] {
+     liveGroups ??
+     readLocalStorageValue(groupsStorageKey, NO_GROUPS, groupsSchema)
+       .map(restoreSplitLayout)
+-      .filter((group) => group.groupId !== undefined && group.panes.length > 1)
++      .filter((group) => group.groupId !== undefined && splitMembers(group).length > 1)
+   );
+ }
+ 
++/** Takes a thread out of a layout and its group, together with its panel. */
++export function removeSplitMember(layout: SplitLayout, key: string): SplitLayout {
++  const pane = layout.panes.find((candidate) => splitTargetKey(candidate.target) === key);
++  const next = pane ? closeSplitPane(layout, pane.id) : layout;
++  if (!next.closed?.some(({ target }) => splitTargetKey(target) === key)) return next;
++  const { closed, ...rest } = next;
++  const others = closed.filter(({ target }) => splitTargetKey(target) !== key);
++  return withSplitGroup({ ...rest, ...(others.length > 0 ? { closed: others } : {}) });
++}
++
+ /**
+  * Stores `layout` in place of its group. A thread is in one group at a time, so the other groups
+- * give up the threads it shows, and a group left with one thread is gone. That also covers a group
+- * whose second-to-last panel closed: a thread shown alone is in no group.
++ * give up its threads, and a group left with one thread is gone. A layout with no group leaves the
++ * saved ones as they are.
+  */
+ export function recordSplitGroup(
+   groups: readonly SplitLayout[],
+   layout: SplitLayout,
+ ): readonly SplitLayout[] {
+-  const shown = new Set(layout.panes.map((pane) => splitTargetKey(pane.target)));
++  if (layout.groupId === undefined) return groups;
++  const members = splitMembers(layout);
++  const isGroup = members.length > 1;
+   const others = groups.flatMap((group) => {
+-    if (group.groupId === layout.groupId) return [layout];
+-    const rest = group.panes
+-      .filter((pane) => shown.has(splitTargetKey(pane.target)))
+-      .reduce((current, pane) => closeSplitPane(current, pane.id), group);
+-    return rest.panes.length > 1 ? [rest] : [];
++    if (group.groupId === layout.groupId) return isGroup ? [layout] : [];
++    if (!isGroup) return [group];
++    const rest = members.reduce(
++      (current, { target }) => removeSplitMember(current, splitTargetKey(target)),
++      group,
++    );
++    return splitMembers(rest).length > 1 ? [rest] : [];
+   });
+-  return layout.groupId === undefined || others.includes(layout) ? others : [...others, layout];
++  return !isGroup || others.includes(layout) ? others : [...others, layout];
+ }
+ 
+ export function readSplitDraftIds(): ReadonlySet<string> {
+@@ -235,7 +283,9 @@ export function readSplitDraftIds(): ReadonlySet<string> {
+ }
+ 
+ export function splitColorsOf(groups: readonly SplitLayout[]): ReadonlySet<number> {
+-  return new Set(groups.flatMap((group) => group.panes.flatMap((pane) => pane.color ?? [])));
++  return new Set(
++    groups.flatMap((group) => splitMembers(group).flatMap((member) => member.color ?? [])),
++  );
+ }
+ 
+ const layoutListeners = new Set<() => void>();
+@@ -258,9 +308,9 @@ export function useSplitPaneKeys() {
+ 
+ export interface SplitLink {
+   readonly groupId: string;
+-  /** The group is the one on screen. */
++  /** One of the group's threads is on screen. */
+   readonly shown: boolean;
+-  /** Thread keys in panel order, each with its panel's color. */
++  /** Thread keys, open panels first, each with its color. */
+   readonly members: ReadonlyArray<{ readonly key: string; readonly color: number }>;
+ }
+ 
+@@ -303,13 +353,13 @@ export function useCollapsedSplitGroups() {
+ /** The saved groups as JSON, so the snapshot stays stable while only sizes or focus change. */
+ export function useSplitLinksSnapshot(): string {
+   return useSyncExternalStore(subscribeSplitGroups, () => {
+-    const shownId = readSplitLayout().groupId;
++    const { panes } = readSplitLayout();
+     const links: SplitLink[] = readSplitGroups().map((group) => ({
+       groupId: group.groupId!,
+-      shown: group.groupId === shownId,
+-      members: group.panes.map((pane) => ({
+-        key: splitTargetKey(pane.target),
+-        color: pane.color ?? 0,
++      shown: panes.some((pane) => findSplitMember(group, splitTargetKey(pane.target))),
++      members: splitMembers(group).map(({ target, color }) => ({
++        key: splitTargetKey(target),
++        color: color ?? 0,
+       })),
+     }));
+     return JSON.stringify(links);
+@@ -341,9 +391,8 @@ export function saveSplitLayout(layout: SplitLayout) {
+ function removeFromSplitGroups(key: string) {
+   storeSplitGroups(
+     readSplitGroups().flatMap((group) => {
+-      const pane = group.panes.find((candidate) => splitTargetKey(candidate.target) === key);
+-      const rest = pane ? closeSplitPane(group, pane.id) : group;
+-      return rest.panes.length > 1 ? [rest] : [];
++      const rest = removeSplitMember(group, key);
++      return splitMembers(rest).length > 1 ? [rest] : [];
+     }),
+   );
+   for (const listener of layoutListeners) listener();
+@@ -388,21 +437,108 @@ export function navigateSplitLayout(
+ }
+ 
+ /**
+- * Opens a thread by navigation: in its own group when it has one, otherwise by itself. The group on
+- * screen keeps its threads either way.
++ * Opens a thread by navigation: with its group's open panels when it has one there, otherwise by
++ * itself. A thread whose panel was closed opens alone in its group's color. Saved groups keep
++ * their panels and threads either way.
+  */
+ export function navigateSplitWorkspace(
+   layout: SplitLayout,
+   target: ThreadRouteTarget,
+-  resolve: (target: ThreadRouteTarget) => ThreadRouteTarget,
++  resolve: Resolve,
+   groups: readonly SplitLayout[],
+ ): SplitLayout {
+   const home = findSplitPane(layout, target, resolve)
+     ? layout
+-    : (groups.find((group) => findSplitPane(group, target, resolve)) ??
+-      (layout.panes.length > 1 ? emptySplitLayout : layout));
+-  // A layout saved before groups existed becomes one here.
+-  return withSplitGroup(navigateSplitLayout(home, target, resolve), splitColorsOf(groups));
++    : groups.find((group) => findSplitPane(group, target, resolve));
++  if (home && (home.groupId !== undefined || home.panes.length > 1))
++    // A layout saved before groups existed becomes one here.
++    return withSplitGroup(navigateSplitLayout(home, target, resolve), splitColorsOf(groups));
++  const alone = navigateSplitLayout(withoutSplitGroup(layout), target, resolve);
++  const key = splitTargetKey(resolve(target));
++  const color = groups.flatMap((group) => findSplitMember(group, key, resolve)?.color ?? [])[0];
++  return color === undefined
++    ? alone
++    : { ...alone, panes: alone.panes.map((pane) => ({ ...pane, color })) };
++}
++
++/**
++ * The layout as part of the group that a thread opened beside it belongs in: the group of the
++ * thread on screen, else the incoming thread's. That group's other threads wait as closed.
++ */
++export function joinSplitGroup(
++  layout: SplitLayout,
++  incoming: ThreadRouteTarget,
++  resolve: Resolve,
++  groups: readonly SplitLayout[],
++): SplitLayout {
++  const [pane] = layout.panes;
++  if (!pane || layout.panes.length > 1 || layout.closed) return layout;
++  const paneKey = splitTargetKey(resolve(pane.target));
++  const incomingKey = splitTargetKey(resolve(incoming));
++  const group =
++    groups.find((candidate) => findSplitMember(candidate, paneKey, resolve)) ??
++    groups.find((candidate) => findSplitMember(candidate, incomingKey, resolve));
++  if (!group?.groupId) return layout;
++  return {
++    ...withoutSplitGroup(layout),
++    orientation: layout.orientation,
++    groupId: group.groupId,
++    closed: splitMembers(group).flatMap((member) => {
++      const target = resolve(member.target);
++      return member.color === undefined ||
++        target.kind === "draft" ||
++        splitTargetKey(target) === paneKey
++        ? []
++        : [{ target, color: member.color }];
++    }),
++    panes: [
++      { id: pane.id, target: pane.target, color: findSplitMember(group, paneKey, resolve)?.color },
++    ],
++  };
++}
++
++/** Moves a thread that is about to get a panel out of the closed ones, with its color. */
++function takeClosed(layout: SplitLayout, target: ThreadRouteTarget, resolve: Resolve) {
++  const key = splitTargetKey(resolve(target));
++  const own = layout.closed?.find((member) => splitTargetKey(resolve(member.target)) === key);
++  if (!own) return { rest: layout, color: undefined };
++  const { closed, ...rest } = layout;
++  const others = closed!.filter((member) => member !== own);
++  return { rest: { ...rest, ...(others.length > 0 ? { closed: others } : {}) }, color: own.color };
++}
++
++/** Shows another thread in a panel. The thread it showed stays in the group. */
++export function replaceSplitPane(
++  layout: SplitLayout,
++  id: string,
++  target: ThreadRouteTarget,
++  resolve: Resolve,
++  usedColors?: ReadonlySet<number>,
++): SplitLayout {
++  const old = layout.panes.find((pane) => pane.id === id);
++  if (!old) return layout;
++  const { rest, color } = takeClosed(layout, target, resolve);
++  return withSplitGroup(
++    {
++      ...rest,
++      ...closedWith(rest, old),
++      active: id,
++      panes: layout.panes.map((pane) =>
++        pane.id === id ? { id, target, ...(color === undefined ? {} : { color }) } : pane,
++      ),
++    },
++    usedColors,
++  );
++}
++
++/** The closed threads once `pane` closes. A new thread that was never sent has nothing to keep. */
++function closedWith(
++  layout: SplitLayout,
++  { target, color }: SplitPane,
++): Pick<SplitLayout, "closed"> {
++  return target.kind === "draft" || color === undefined
++    ? {}
++    : { closed: [...(layout.closed ?? []), { target, color }] };
+ }
+ 
+ export function openSplitPane(
+@@ -416,10 +552,9 @@ export function openSplitPane(
+   if (existing) return { ...layout, active: existing.id };
+   if (layout.panes.length >= MAX_SPLIT_PANES) return layout;
+   const id = randomUUID();
+-  const next = withSplitGroup(
+-    { ...layout, panes: [...layout.panes, { id, target }], active: id },
+-    usedColors,
+-  );
++  const { rest, color } = takeClosed(layout, target, resolve);
++  const pane = { id, target, ...(color === undefined ? {} : { color }) };
++  const next = withSplitGroup({ ...rest, panes: [...layout.panes, pane], active: id }, usedColors);
+   const tree = layoutSplitTree(layout);
+   if (!tree || (!placement && !layout.tree)) return next;
+   const destination = placement?.paneId ?? layout.active;
+@@ -428,15 +563,18 @@ export function openSplitPane(
+   return applySplitTree(next, placeSplitTreePane(tree, id, destination, edge, false));
+ }
+ 
++/** Closes a panel. Its thread stays in the group. */
+ export function closeSplitPane(layout: SplitLayout, id: string): SplitLayout {
+   const index = layout.panes.findIndex((pane) => pane.id === id);
+-  if (index < 0) return layout;
++  const closing = layout.panes[index];
++  if (!closing) return layout;
+   const panes = layout.panes.filter((pane) => pane.id !== id);
+   const { tree, ...rest } = layout;
+   const remaining = tree ? removeSplitTreePane(tree, id) : null;
+   return withSplitGroup({
+     ...rest,
+     ...(remaining ? { tree: remaining } : {}),
++    ...closedWith(layout, closing),
+     panes,
+     active: layout.active === id ? ((panes[index] ?? panes[index - 1])?.id ?? null) : layout.active,
+   });
+@@ -459,10 +597,11 @@ export function moveSplitPane(
+ 
+ export function promoteSplitPane(layout: SplitLayout, id: string, threadRef: ScopedThreadRef) {
+   const target = { kind: "server", threadRef } as const;
++  const key = splitTargetKey(target);
+   const duplicate = layout.panes.find(
+-    (pane) => pane.id !== id && splitTargetKey(pane.target) === splitTargetKey(target),
++    (pane) => pane.id !== id && splitTargetKey(pane.target) === key,
+   );
+-  const next = duplicate ? closeSplitPane(layout, duplicate.id) : layout;
++  const next = removeSplitMember(layout, key);
+   return {
+     ...next,
+     active: duplicate && layout.active === duplicate.id ? id : next.active,
+@@ -474,7 +613,7 @@ export const SPLIT_OPEN_EVENT = "t3code:split-open";
+ export const SPLIT_JUMP_EVENT = "t3code:split-jump";
+ export const SPLIT_DETACH_EVENT = "t3code:split-detach";
+ 
+-/** Unlinks a thread from its group. The workspace closes its panel when the group is on screen. */
++/** Takes a thread out of its group. The workspace closes its panel when others are open beside it. */
+ export function detachSplitThread(key: string) {
+   const handled = !window.dispatchEvent(
+     new CustomEvent<string>(SPLIT_DETACH_EVENT, { cancelable: true, detail: key }),
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index b705068ddc0..54d1ed4b948 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -175,13 +175,35 @@ test(
+     await chooseFromMenu(alpha.threadId, /^Pin\b/);
+     await expect(row(bravo.threadId)).toBeVisible();
+ 
+-    // Unlinking works for the group on screen and for one that is not.
+-    await chooseFromMenu(delta.threadId, "Unlink from split");
++    // Closing a panel leaves its thread in the group, which can then open it alone or bring it back.
++    await browser
++      .locator("[data-split-active]")
++      .getByRole("button", "Close panel", { exact: true })
++      .click();
++    await expect(panels).toHaveCount(1);
++    await expect(browser.locator("[data-split-link]")).toHaveCount(4);
++    const [shown] = await titles();
++    const [open, shut] = shown === "Alpha" ? [alpha, bravo] : [bravo, alpha];
++    await expect(browser.locator("[data-split-tint]")).toHaveCount(1);
++    await app.screenshot("split-groups-panel-closed");
++    await row(shut.threadId).click();
++    await expect(panels).toHaveCount(1);
++    await expect.poll(titles).toEqual([shown === "Alpha" ? "Bravo" : "Alpha"]);
++    await expect(browser.locator("[data-split-link]")).toHaveCount(4);
++    await browser.reload();
++    await expect(browser.locator("[data-split-link]")).toHaveCount(4);
++    await chooseFromMenu(open.threadId, "Open to the side");
++    await expect(panels).toHaveCount(2);
++    await expect(browser.locator("[data-split-link]")).toHaveCount(4);
++
++    // Only ungrouping takes a thread out, for the group on screen and for one that is not.
++    await chooseFromMenu(delta.threadId, "Ungroup");
+     await expect(browser.locator("[data-split-link]")).toHaveCount(2);
+     await expect(panels).toHaveCount(2);
+-    await chooseFromMenu(bravo.threadId, "Unlink from split");
++    await chooseFromMenu(bravo.threadId, "Ungroup");
+     await expect(panels).toHaveCount(1);
+     await expect(browser.locator("[data-split-link]")).toHaveCount(0);
++    await expect(browser.locator("[data-split-tint]")).toHaveCount(0);
+     expect(await titles()).toEqual(["Alpha"]);
+   },
+ );

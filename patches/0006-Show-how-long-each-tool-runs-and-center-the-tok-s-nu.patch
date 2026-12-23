@@ -1,0 +1,534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:53:56 -0800
+Subject: [PATCH 06/17] Show how long each tool runs, and center the tok/s
+ number
+
+A tool line counts up from the server's start time while it runs and keeps its
+final time after. A collapsed group shows the time its tools ran for.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../components/chat/MessagesTimeline.logic.ts |  6 ++
+ .../components/chat/TimelineWorkEntryRow.tsx  |  3 +
+ .../components/chat/TimelineWorkGroupRows.tsx | 65 ++++++++++---------
+ .../src/components/chat/TokenSpeedMeter.tsx   |  2 +-
+ apps/web/src/components/chat/ToolTime.tsx     | 50 ++++++++++++++
+ apps/web/src/components/chat/WorkLog.tsx      | 26 +++++++-
+ .../src/components/chat/toolTiming.test.ts    | 55 ++++++++++++++++
+ apps/web/src/components/chat/toolTiming.ts    | 60 +++++++++++++++++
+ scripts/scenarios/token-speed.e2e.ts          | 37 +++++++++++
+ 9 files changed, 271 insertions(+), 33 deletions(-)
+ create mode 100644 apps/web/src/components/chat/ToolTime.tsx
+ create mode 100644 apps/web/src/components/chat/toolTiming.test.ts
+ create mode 100644 apps/web/src/components/chat/toolTiming.ts
+
+diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+index a4d20f0cf2c..d3140146c62 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+@@ -94,6 +94,7 @@ import {
+   formatSearchToolLabel,
+ } from "@t3tools/shared/toolActivityCopy";
+ import { isHostPath } from "@t3tools/shared/path";
++import { toolGroupDurationMs } from "./toolTiming";
+ 
+ export function timelineEntryRunId(entry: TimelineEntry): RunId | null {
+   if (entry.kind === "message") {
+@@ -653,6 +654,8 @@ type MessagesTimelineRowContent =
+       toolIcon?: WorkLogEntry["toolIcon"];
+       /** The group's tool source, so a client can show an icon the provider didn't send. */
+       toolSourceKey?: string;
++      /** How long the group's tools ran for. */
++      toolDurationMs?: number | undefined;
+       hasFailure: boolean;
+     }
+   | {
+@@ -2640,6 +2643,7 @@ export function deriveMessagesTimelineRows(
+             primarySourceIcon ??
+             visibleGroupedEntries.findLast((entry) => entry.toolIcon !== undefined)?.toolIcon;
+           const latestToolEntry = visibleGroupedEntries.findLast(workLogEntryIsToolLike);
++          const toolDurationMs = toolGroupDurationMs(visibleGroupedEntries);
+           const singleEntry =
+             visibleGroupedEntries.length === 1 ? (visibleGroupedEntries[0] ?? null) : null;
+           nextRows.push({
+@@ -2659,6 +2663,7 @@ export function deriveMessagesTimelineRows(
+             ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
+             ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
+             ...(primarySourceKey ? { toolSourceKey: primarySourceKey } : {}),
++            ...(toolDurationMs === undefined ? {} : { toolDurationMs }),
+             hasFailure:
+               latestToolEntry !== undefined &&
+               workEntryDisplayIndicatesToolFailure(latestToolEntry),
+@@ -3432,6 +3437,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
+         a.summary === bw.summary &&
+         a.summaryKind === bw.summaryKind &&
+         a.toolSurface === bw.toolSurface &&
++        a.toolDurationMs === bw.toolDurationMs &&
+         Equal.equals(a.toolIcon, bw.toolIcon) &&
+         a.hasFailure === bw.hasFailure
+       );
+diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+index 5d75e215151..05233aa08df 100644
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+@@ -42,6 +42,8 @@ import { findRevealRef } from "./markdownFindContext";
+ import { workGroupImageGallery } from "./markdownImageGallery";
+ import { McpSignInAction } from "./McpSignInAction";
+ import { useMcpServerIcon } from "./McpServerIconsContext";
++import { ToolTime } from "./ToolTime";
++import { toolTiming } from "./toolTiming";
+ import { McpSignInCard } from "./McpSignInCard";
+ import * as DateTime from "effect/DateTime";
+ import {
+@@ -813,6 +815,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+           </p>
+         </div>
+       }
++      time={toolTiming(workEntry) ? <ToolTime entry={workEntry} /> : null}
+       trailing={
+         <>
+           {/* Notices skip the timestamp so hovering never moves Sign in. */}
+diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+index 201d4882867..e9067cb63be 100644
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -65,6 +65,7 @@ import {
+ import { sliceThoughtPreviewSource, thoughtPreviewMarkdown } from "./TimelineWorkEntryRow.logic";
+ import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
+ import { useMcpServerIcon } from "./McpServerIconsContext";
++import { ToolDuration, ToolTime } from "./ToolTime";
+ 
+ export const WorkGroupSection = memo(function WorkGroupSection({
+   anchorKey,
+@@ -739,37 +740,40 @@ export function LiveWorkEntryTimelineRow({
+           wrapLabel
+         />
+       ) : null}
+-      <LiveActivityRow
+-        label={
+-          thoughtIsStatus ? (
+-            row.active ? (
+-              gt`Thinking`
++      <span className="flex min-w-0 max-w-full items-baseline gap-1.5">
++        <LiveActivityRow
++          label={
++            thoughtIsStatus ? (
++              row.active ? (
++                gt`Thinking`
++              ) : (
++                gt`Thought`
++              )
++            ) : row.entry.itemType === "reasoning" ? (
++              <ChatMarkdown
++                inline
++                text={sliceThoughtPreviewSource(row.entry.detail ?? label)}
++                cwd={ctx.markdownCwd}
++                parseRawHtml={false}
++                extensions={
++                  row.active
++                    ? thoughtPreviewMarkdown(gt`Thinking`)
++                    : thoughtPreviewMarkdown(gt`Thought`)
++                }
++              />
++            ) : threadLabel ? (
++              <ThreadReadLabel label={threadLabel} linked={false} />
+             ) : (
+-              gt`Thought`
++              label
+             )
+-          ) : row.entry.itemType === "reasoning" ? (
+-            <ChatMarkdown
+-              inline
+-              text={sliceThoughtPreviewSource(row.entry.detail ?? label)}
+-              cwd={ctx.markdownCwd}
+-              parseRawHtml={false}
+-              extensions={
+-                row.active
+-                  ? thoughtPreviewMarkdown(gt`Thinking`)
+-                  : thoughtPreviewMarkdown(gt`Thought`)
+-              }
+-            />
+-          ) : threadLabel ? (
+-            <ThreadReadLabel label={threadLabel} linked={false} />
+-          ) : (
+-            label
+-          )
+-        }
+-        iconName={workEntryIconName(row.entry)}
+-        toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
+-        failed={failed}
+-        active={row.active}
+-      />
++          }
++          iconName={workEntryIconName(row.entry)}
++          toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
++          failed={failed}
++          active={row.active}
++        />
++        <ToolTime entry={row.entry} />
++      </span>
+     </button>
+   );
+ }
+@@ -789,6 +793,7 @@ export function WorkGroupToggleTimelineRow({
+       failed={row.hasFailure}
+       expanded={row.expanded}
+       createdAt={row.createdAt}
++      durationMs={row.toolDurationMs}
+       timestampFormat={ctx.timestampFormat}
+       onToggle={() => ctx.onToggleWorkGroup(row.groupId, row.id)}
+     />
+@@ -802,6 +807,7 @@ function WorkGroupHeader(props: {
+   failed?: boolean | undefined;
+   expanded: boolean;
+   createdAt: string;
++  durationMs?: number | undefined;
+   timestampFormat: TimestampFormat;
+   onToggle: () => void;
+ }) {
+@@ -820,6 +826,7 @@ function WorkGroupHeader(props: {
+         />
+       }
+       label={<span className="block truncate">{props.label}</span>}
++      time={props.durationMs === undefined ? null : <ToolDuration durationMs={props.durationMs} />}
+       trailing={
+         <TimelineRowTimestamp createdAt={props.createdAt} timestampFormat={props.timestampFormat} />
+       }
+diff --git a/apps/web/src/components/chat/TokenSpeedMeter.tsx b/apps/web/src/components/chat/TokenSpeedMeter.tsx
+index 60e598a14d9..5229bcee1a8 100644
+--- a/apps/web/src/components/chat/TokenSpeedMeter.tsx
++++ b/apps/web/src/components/chat/TokenSpeedMeter.tsx
+@@ -67,7 +67,7 @@ export function TokenSpeedMeter(props: { threadRef: ScopedThreadRef; running: bo
+           <span
+             data-token-speed={finished === null ? "live" : "finished"}
+             className={cn(
+-              "min-w-16 shrink-0 cursor-default text-end text-xs tabular-nums whitespace-nowrap max-sm:hidden",
++              "-ms-0.5 min-w-17 shrink-0 cursor-default text-center text-sm tabular-nums whitespace-nowrap max-sm:hidden",
+               props.running ? "text-(--split-line,var(--foreground))" : "text-muted-foreground",
+             )}
+           />
+diff --git a/apps/web/src/components/chat/ToolTime.tsx b/apps/web/src/components/chat/ToolTime.tsx
+new file mode 100644
+index 00000000000..4eb8e56611b
+--- /dev/null
++++ b/apps/web/src/components/chat/ToolTime.tsx
+@@ -0,0 +1,50 @@
++import { durationClock, toServerClock } from "@t3tools/client-runtime/clock";
++import { formatLiveDuration } from "@t3tools/shared/orchestrationTimingCopy";
++import { useMessages } from "gt-react";
++import { use } from "react";
++
++import { tickTextContent } from "~/lib/tickTextContent";
++import type { WorkLogEntry } from "../../session-logic";
++import { TimelineRowCtx } from "./timelineRowContext";
++import { formatToolDuration, toolTiming } from "./toolTiming";
++
++const className = "shrink-0 whitespace-nowrap text-muted-foreground text-xs tabular-nums";
++
++/** How long a tool has been running, counting up, or how long it ran for. */
++export function ToolTime({ entry }: { entry: WorkLogEntry }) {
++  const timing = toolTiming(entry);
++  if (timing === null) return null;
++  return timing.durationMs === null ? (
++    <RunningToolTime startedAtMs={timing.startedAtMs} />
++  ) : (
++    <ToolDuration durationMs={timing.durationMs} />
++  );
++}
++
++export function ToolDuration({ durationMs }: { durationMs: number }) {
++  const m = useMessages();
++  return (
++    <span data-tool-time="finished" className={className}>
++      {formatToolDuration(durationMs, m)}
++    </span>
++  );
++}
++
++function RunningToolTime({ startedAtMs }: { startedAtMs: number }) {
++  const m = useMessages();
++  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
++  return (
++    <span
++      // A screen reader would otherwise read the row again on every tick.
++      aria-hidden
++      data-tool-time="running"
++      ref={tickTextContent(
++        (nowMs) =>
++          formatLiveDuration(toServerClock(activeThreadEnvironmentId, nowMs) - startedAtMs, m),
++        true,
++        durationClock(startedAtMs - toServerClock(activeThreadEnvironmentId, 0)),
++      )}
++      className={className}
++    />
++  );
++}
+diff --git a/apps/web/src/components/chat/WorkLog.tsx b/apps/web/src/components/chat/WorkLog.tsx
+index c44e8cfb4cb..d346d720d9e 100644
+--- a/apps/web/src/components/chat/WorkLog.tsx
++++ b/apps/web/src/components/chat/WorkLog.tsx
+@@ -47,6 +47,8 @@ export function WorkLogList({ children }: { children: ReactNode }) {
+ type RowContent = {
+   icon?: ReactNode;
+   label: ReactNode;
++  /** Stays readable right after the label, which truncates before it. */
++  time?: ReactNode;
+   trailing?: ReactNode;
+   wrapLabel?: boolean;
+ };
+@@ -56,7 +58,14 @@ const focusRingClassName =
+ 
+ type LineProps = Omit<ComponentProps<"div">, "className" | "style" | "children">;
+ 
+-function WorkLogLine({ icon, label, trailing, wrapLabel, ...lineProps }: RowContent & LineProps) {
++function WorkLogLine({
++  icon,
++  label,
++  time,
++  trailing,
++  wrapLabel,
++  ...lineProps
++}: RowContent & LineProps) {
+   return (
+     <div
+       {...lineProps}
+@@ -76,13 +85,15 @@ function WorkLogLine({ icon, label, trailing, wrapLabel, ...lineProps }: RowCont
+         ) : null}
+         <div
+           className={cn(
+-            "min-w-0 flex-1 text-secondary-label",
++            "min-w-0 text-secondary-label",
++            !time && "flex-1",
+             // A wrapped label with no spaces still has to break, or the lane clips it unmarked.
+             wrapLabel ? "wrap-anywhere" : "truncate [&_*]:whitespace-nowrap",
+           )}
+         >
+           {label}
+         </div>
++        {time}
+       </div>
+       {trailing}
+     </div>
+@@ -102,6 +113,7 @@ function useRowClassName(interactive: boolean, focusable = interactive) {
+ export function WorkLogButton({
+   icon,
+   label,
++  time,
+   trailing,
+   wrapLabel = false,
+   ...buttonProps
+@@ -109,7 +121,13 @@ export function WorkLogButton({
+   const className = useRowClassName(true);
+   return (
+     <button {...buttonProps} type="button" className={className}>
+-      <WorkLogLine icon={icon} label={label} trailing={trailing} wrapLabel={wrapLabel} />
++      <WorkLogLine
++        icon={icon}
++        label={label}
++        time={time}
++        trailing={trailing}
++        wrapLabel={wrapLabel}
++      />
+     </button>
+   );
+ }
+@@ -125,6 +143,7 @@ type RowProps = Omit<ComponentProps<"div">, "className" | "style"> & {
+ export function WorkLogRow({
+   icon,
+   label,
++  time,
+   trailing,
+   wrapLabel = false,
+   toggle,
+@@ -140,6 +159,7 @@ export function WorkLogRow({
+         {...toggle}
+         icon={icon}
+         label={label}
++        time={time}
+         trailing={trailing}
+         wrapLabel={wrapLabel}
+       />
+diff --git a/apps/web/src/components/chat/toolTiming.test.ts b/apps/web/src/components/chat/toolTiming.test.ts
+new file mode 100644
+index 00000000000..e1aac2c65ad
+--- /dev/null
++++ b/apps/web/src/components/chat/toolTiming.test.ts
+@@ -0,0 +1,55 @@
++import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
++import { mSource } from "gt-react";
++import * as DateTime from "effect/DateTime";
++import { describe, expect, it } from "vite-plus/test";
++
++import type { WorkLogEntry } from "../../session-logic";
++import { formatToolDuration, toolGroupDurationMs, toolTiming } from "./toolTiming";
++
++const START = Date.parse("2026-12-22T17:00:00Z");
++const entry = (
++  startMs: number | null,
++  endMs: number | null,
++  toolLifecycleStatus: WorkLogEntry["toolLifecycleStatus"] = "completed",
++  type = "command_execution",
++) => ({
++  toolLifecycleStatus,
++  projectedItem: {
++    item: {
++      type,
++      startedAt: startMs === null ? null : DateTime.makeUnsafe(START + startMs),
++      completedAt: endMs === null ? null : DateTime.makeUnsafe(START + endMs),
++    },
++  } as unknown as OrchestrationV2ProjectedTurnItem,
++});
++
++describe("tool timing", () => {
++  it("counts up while a tool runs and keeps its final time", () => {
++    expect(toolTiming(entry(0, null, "inProgress"))).toEqual({
++      startedAtMs: START,
++      durationMs: null,
++    });
++    expect(toolTiming(entry(0, 5_170))?.durationMs).toBe(5_170);
++    expect(toolTiming(entry(0, 900, "failed"))?.durationMs).toBe(900);
++  });
++
++  it("shows nothing it has no time for", () => {
++    expect(toolTiming(entry(null, null, "inProgress"))).toBeNull();
++    expect(toolTiming(entry(0, null, "stopped"))).toBeNull();
++    expect(toolTiming(entry(0, 5_000, "completed", "reasoning"))).toBeNull();
++    expect(toolGroupDurationMs([entry(0, null, "inProgress")])).toBeUndefined();
++  });
++
++  it("counts overlapping tools of a group once and skips the pauses", () => {
++    expect(toolGroupDurationMs([entry(10_000, 12_000), entry(0, 4_000), entry(1_000, 3_000)])).toBe(
++      6_000,
++    );
++    expect(toolGroupDurationMs([entry(0, 4_000), entry(3_000, 5_000)])).toBe(5_000);
++  });
++
++  it("formats short, live-matching and long times", () => {
++    expect(
++      [0, 99, 100, 5_170, 12_400, 65_000].map((ms) => formatToolDuration(ms, mSource)),
++    ).toEqual(["<0.1s", "<0.1s", "0.1s", "5.1s", "12s", "1m 5s"]);
++  });
++});
+diff --git a/apps/web/src/components/chat/toolTiming.ts b/apps/web/src/components/chat/toolTiming.ts
+new file mode 100644
+index 00000000000..9ff1a6f4d2e
+--- /dev/null
++++ b/apps/web/src/components/chat/toolTiming.ts
+@@ -0,0 +1,60 @@
++import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
++import { formatLiveDuration } from "@t3tools/shared/orchestrationTimingCopy";
++import * as DateTime from "effect/DateTime";
++import { type M, msg } from "gt-react";
++
++import type { WorkLogEntry } from "../../session-logic";
++
++const TIMED_ITEM_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
++  "command_execution",
++  "dynamic_tool",
++  "file_change",
++  "file_search",
++  "web_search",
++]);
++
++export interface ToolTiming {
++  readonly startedAtMs: number;
++  /** Null while the tool still runs. */
++  readonly durationMs: number | null;
++}
++
++/** The server's own start and end of a tool call, or null when it recorded none. */
++export function toolTiming(
++  entry: Pick<WorkLogEntry, "projectedItem" | "toolLifecycleStatus">,
++): ToolTiming | null {
++  const item = entry.projectedItem?.item;
++  if (!item || !TIMED_ITEM_TYPES.has(item.type) || item.startedAt === null) return null;
++  const startedAtMs = DateTime.toEpochMillis(item.startedAt);
++  if (item.completedAt !== null) {
++    const durationMs = Math.max(0, DateTime.toEpochMillis(item.completedAt) - startedAtMs);
++    return { startedAtMs, durationMs };
++  }
++  return entry.toolLifecycleStatus === "inProgress" ? { startedAtMs, durationMs: null } : null;
++}
++
++/** Time a group's tools ran for. Tools that ran at once count once, and pauses between them don't. */
++export function toolGroupDurationMs(
++  entries: ReadonlyArray<Pick<WorkLogEntry, "projectedItem" | "toolLifecycleStatus">>,
++): number | undefined {
++  const spans = entries
++    .flatMap((entry) => {
++      const timing = toolTiming(entry);
++      return timing === null || timing.durationMs === null
++        ? []
++        : [{ start: timing.startedAtMs, end: timing.startedAtMs + timing.durationMs }];
++    })
++    .sort((a, b) => a.start - b.start);
++  if (spans.length === 0) return undefined;
++  let total = 0;
++  let countedUntil = -Infinity;
++  for (const { start, end } of spans) {
++    total += Math.max(0, end - Math.max(start, countedUntil));
++    countedUntil = Math.max(countedUntil, end);
++  }
++  return total;
++}
++
++export function formatToolDuration(durationMs: number, m: M): string {
++  return durationMs < 100 ? m(msg`<0.1s`) : formatLiveDuration(durationMs, m);
++}
+diff --git a/scripts/scenarios/token-speed.e2e.ts b/scripts/scenarios/token-speed.e2e.ts
+index 2eb84674047..062de0224a4 100644
+--- a/scripts/scenarios/token-speed.e2e.ts
++++ b/scripts/scenarios/token-speed.e2e.ts
+@@ -39,6 +39,9 @@ test(
+     await browser.keyboard.type("Show me the speed");
+     await editor.press("Enter");
+     const live = browser.locator('[data-split-active] [data-token-speed="live"]');
++    await expect(browser.locator('[data-split-active] [data-tool-time="running"]')).toContainText(
++      /^\d+\.\ds$/,
++    );
+     await expect(live).toContainText(/^~\d+ tok\/s$/);
+     // A working thread keeps its place in its group.
+     await expect(browser.locator("[data-split-link]")).toHaveCount(2);
+@@ -48,7 +51,41 @@ test(
+     await expect(browser.locator("[data-split-active] [data-token-speed]")).toContainText(
+       /^~?\d+ tok\/s$/,
+     );
++    // Same line as the model name, with even space on both sides.
++    const offsets = await browser.evaluate(() => {
++      const pane = document.querySelector("[data-split-active]")!;
++      const textBox = (element: Element) => {
++        const range = document.createRange();
++        range.selectNodeContents(element);
++        return range.getBoundingClientRect();
++      };
++      const middle = (box: DOMRect) => box.top + box.height / 2;
++      const meter = textBox(pane.querySelector("[data-token-speed]")!);
++      const controls = [
++        ...pane.querySelectorAll('[data-chat-composer-controls="footer"] button'),
++      ].filter((button) => button.getBoundingClientRect().width > 0);
++      const before = textBox(controls.at(-1)!);
++      const after = [...pane.querySelectorAll('[data-chat-composer-actions="right"] button svg')]
++        .map((icon) => icon.getBoundingClientRect())
++        .find((box) => box.left > meter.right)!;
++      return {
++        vertical: middle(meter) - middle(before),
++        left: meter.left - before.right,
++        right: after.left - meter.right,
++      };
++    });
++    expect(Math.abs(offsets.vertical)).toBeLessThanOrEqual(0.5);
++    expect(Math.abs(offsets.left - offsets.right)).toBeLessThanOrEqual(2);
+     await app.screenshot("token-speed-finished");
++    // The finished turn keeps how long each tool ran for.
++    await browser
++      .locator("[data-split-active]")
++      .getByRole("button", "Worked for", { exact: false })
++      .click();
++    await expect(
++      browser.locator('[data-split-active] [data-tool-time="finished"]').first(),
++    ).toContainText(/^<?\d+(\.\d)?s$/);
++    await app.screenshot("tool-times-finished");
+     await expect(
+       browser.locator("[data-split-pane]:not([data-split-active]) [data-token-speed]"),
+     ).toHaveCount(0);

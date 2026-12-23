@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:57:27 -0800
+Subject: [PATCH 13/17] Time a thought that a running tool follows
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/components/chat/toolTiming.test.ts    |  7 ++
+ apps/web/src/components/chat/toolTiming.ts    | 88 +++++++++----------
+ 2 files changed, 51 insertions(+), 44 deletions(-)
+
+diff --git a/apps/web/src/components/chat/toolTiming.test.ts b/apps/web/src/components/chat/toolTiming.test.ts
+index 172de97032f..c9436f0aa35 100644
+--- a/apps/web/src/components/chat/toolTiming.test.ts
++++ b/apps/web/src/components/chat/toolTiming.test.ts
+@@ -56,6 +56,13 @@ describe("tool timing", () => {
+       toolTiming(running, [running, ...steps, entry(12_000, null, "inProgress")])?.durationMs,
+     ).toBe(6_000);
+     expect(toolGroupDurationMs([thought, ...steps])).toBe(20_000);
++    // Marked finished as soon as a step follows, before the provider closes it.
++    const settled = entry(0, null, "completed", "reasoning");
++    expect(toolTiming(settled, [settled, entry(7_000, null, "inProgress")])?.durationMs).toBe(
++      7_000,
++    );
++    expect(toolTiming(settled, [settled, entry(7_000, 7_000)])?.durationMs).toBe(7_000);
++    expect(toolTiming(settled, [settled])).toBeNull();
+   });
+ 
+   it("counts overlapping tools of a group once and skips the pauses", () => {
+diff --git a/apps/web/src/components/chat/toolTiming.ts b/apps/web/src/components/chat/toolTiming.ts
+index b9f95facc8d..95fc196cf3b 100644
+--- a/apps/web/src/components/chat/toolTiming.ts
++++ b/apps/web/src/components/chat/toolTiming.ts
+@@ -35,63 +35,63 @@ export function toolTiming(
+   entry: TimedEntry,
+   group?: ReadonlyArray<TimedEntry>,
+ ): ToolTiming | null {
+-  const timing = recordedTiming(entry);
+-  if (timing === null || group === undefined || entry.projectedItem?.item.type !== "reasoning")
+-    return timing;
+-  const { startedAtMs, durationMs } = timing;
+-  const endedAtMs = durationMs === null ? Infinity : startedAtMs + durationMs;
+-  const inside = group.slice(group.findIndex(({ id }) => id === entry.id) + 1).flatMap((step) => {
+-    const other = recordedTiming(step);
+-    if (other === null) return [];
+-    const start = Math.max(startedAtMs, other.startedAtMs);
+-    const end = Math.min(
+-      endedAtMs,
+-      other.durationMs === null ? Infinity : other.startedAtMs + other.durationMs,
+-    );
+-    return end > start ? [{ start, end }] : [];
+-  });
+-  const covered = coveredMs(inside);
+-  if (durationMs !== null) return { startedAtMs, durationMs: durationMs - covered };
+-  // Counting from later by the time the other steps took leaves only the thinking.
+-  if (covered !== Infinity) return { startedAtMs: startedAtMs + covered, durationMs: null };
+-  // Another step runs right now, so the thought stands still until it is done.
+-  const pausedAtMs = Math.min(...inside.filter(({ end }) => end === Infinity).map((s) => s.start));
+-  return {
+-    startedAtMs,
+-    durationMs:
+-      pausedAtMs -
+-      startedAtMs -
+-      coveredMs(
+-        inside.flatMap(({ start, end }) =>
+-          start < pausedAtMs ? [{ start, end: Math.min(end, pausedAtMs) }] : [],
+-        ),
+-      ),
+-  };
++  const span = recordedSpan(entry);
++  if (span === null) return null;
++  const running = entry.toolLifecycleStatus === "inProgress";
++  const later =
++    group && entry.projectedItem?.item.type === "reasoning"
++      ? group
++          .slice(group.findIndex(({ id }) => id === entry.id) + 1)
++          .flatMap((step) => recordedSpan(step) ?? [])
++      : [];
++  if (span.end === Infinity && running && later.every(({ end }) => end !== Infinity))
++    // Counting from later by the time the other steps took leaves only the thinking.
++    return { startedAtMs: span.start + coveredMs(clip(later, span)), durationMs: null };
++  // A thought the provider has not closed yet lasts until the newest step after it.
++  const end =
++    span.end === Infinity
++      ? Math.max(...later.map((step) => (step.end === Infinity ? step.start : step.end)))
++      : span.end;
++  if (end < span.start) return null;
++  const own = { start: span.start, end };
++  return { startedAtMs: span.start, durationMs: end - span.start - coveredMs(clip(later, own)) };
+ }
+ 
+-function recordedTiming(entry: TimedEntry): ToolTiming | null {
++interface Span {
++  readonly start: number;
++  /** Infinity while the server has recorded no end. */
++  readonly end: number;
++}
++
++function recordedSpan(entry: TimedEntry): Span | null {
+   const item = entry.projectedItem?.item;
+   if (!item || !TIMED_ITEM_TYPES.has(item.type) || item.startedAt === null) return null;
+-  const startedAtMs = DateTime.toEpochMillis(item.startedAt);
+-  if (item.completedAt !== null) {
+-    const durationMs = Math.max(0, DateTime.toEpochMillis(item.completedAt) - startedAtMs);
+-    return { startedAtMs, durationMs };
+-  }
+-  return entry.toolLifecycleStatus === "inProgress" ? { startedAtMs, durationMs: null } : null;
++  const start = DateTime.toEpochMillis(item.startedAt);
++  if (item.completedAt !== null)
++    return { start, end: Math.max(start, DateTime.toEpochMillis(item.completedAt)) };
++  return entry.toolLifecycleStatus === "inProgress" || item.type === "reasoning"
++    ? { start, end: Infinity }
++    : null;
++}
++
++function clip(spans: ReadonlyArray<Span>, to: Span): Span[] {
++  return spans.flatMap((span) => {
++    const start = Math.max(span.start, to.start);
++    const end = Math.min(span.end, to.end);
++    return end > start ? [{ start, end }] : [];
++  });
+ }
+ 
+ /** Time a group's steps took. Steps that ran at once count once, and pauses between them don't. */
+ export function toolGroupDurationMs(entries: ReadonlyArray<TimedEntry>): number | undefined {
+   const spans = entries.flatMap((entry) => {
+-    const timing = recordedTiming(entry);
+-    return timing === null || timing.durationMs === null
+-      ? []
+-      : [{ start: timing.startedAtMs, end: timing.startedAtMs + timing.durationMs }];
++    const span = recordedSpan(entry);
++    return span === null || span.end === Infinity ? [] : [span];
+   });
+   return spans.length === 0 ? undefined : coveredMs(spans);
+ }
+ 
+-function coveredMs(spans: ReadonlyArray<{ start: number; end: number }>): number {
++function coveredMs(spans: ReadonlyArray<Span>): number {
+   let total = 0;
+   let countedUntil = -Infinity;
+   for (const { start, end } of spans.toSorted((a, b) => a.start - b.start)) {

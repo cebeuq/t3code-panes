@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:01:20 -0800
+Subject: [PATCH 16/17] Drag the app window by the bar over a panel
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/components/chat/SplitWorkspace.tsx    |  4 ++-
+ .../components/chat/SplitWorkspaceDivider.tsx |  2 +-
+ scripts/scenarios/split-workspace.e2e.ts      | 30 +++++++++++++++++++
+ 3 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/apps/web/src/components/chat/SplitWorkspace.tsx b/apps/web/src/components/chat/SplitWorkspace.tsx
+index 97804edc78d..cb6b83a0108 100644
+--- a/apps/web/src/components/chat/SplitWorkspace.tsx
++++ b/apps/web/src/components/chat/SplitWorkspace.tsx
+@@ -5,6 +5,7 @@ import { T, useGT } from "gt-react";
+ import { Columns2, GripHorizontal, LayoutGrid, Maximize2, Minimize2, Rows2, X } from "lucide-react";
+ import { type CSSProperties, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+ 
++import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../workspaceTitlebar";
+ import {
+   ComposerHandleContext,
+   useComposerHandleContext,
+@@ -830,7 +831,8 @@ const WorkspacePane = memo(function WorkspacePane(props: {
+         <div
+           data-split-controls=""
+           className={cn(
+-            "relative z-10 flex h-7 shrink-0 items-center justify-end border-b px-1",
++            "drag-region relative z-10 flex h-7 shrink-0 items-center justify-end border-b px-1",
++            props.bounds.x === 0 && props.bounds.y === 0 && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+             "border-t-2 border-b-border",
+             active ? "border-t-(--split-line)" : "border-t-(--split-line)/40",
+           )}
+diff --git a/apps/web/src/components/chat/SplitWorkspaceDivider.tsx b/apps/web/src/components/chat/SplitWorkspaceDivider.tsx
+index e2dfbbb8b29..f4e162c336f 100644
+--- a/apps/web/src/components/chat/SplitWorkspaceDivider.tsx
++++ b/apps/web/src/components/chat/SplitWorkspaceDivider.tsx
+@@ -72,7 +72,7 @@ export function SplitWorkspaceDivider({
+             }
+       }
+       className={cn(
+-        "absolute z-10 touch-none outline-none before:absolute before:bg-border hover:before:bg-primary focus-visible:before:bg-primary",
++        "absolute z-10 touch-none outline-none [-webkit-app-region:no-drag] before:absolute before:bg-border hover:before:bg-primary focus-visible:before:bg-primary",
+         columns
+           ? "w-2 -translate-x-1/2 cursor-col-resize before:inset-y-0 before:left-1/2 before:w-px"
+           : "h-2 -translate-y-1/2 cursor-row-resize before:inset-x-0 before:top-1/2 before:h-px",
+diff --git a/scripts/scenarios/split-workspace.e2e.ts b/scripts/scenarios/split-workspace.e2e.ts
+index fd31e9205bd..d30bce5e312 100644
+--- a/scripts/scenarios/split-workspace.e2e.ts
++++ b/scripts/scenarios/split-workspace.e2e.ts
+@@ -111,6 +111,36 @@ test(
+     await expect(panels).toHaveCount(1);
+     await screen.getByRole("button", "Restore workspace", { exact: true }).click();
+     await expect(panels).toHaveCount(2);
++    // The bar over a panel moves the app window. Its buttons and the resize handles do not.
++    const appRegions = await browser.evaluate(() => {
++      const regions = (selector: string) => [
++        ...new Set(
++          [...document.querySelectorAll(selector)].map((element) =>
++            getComputedStyle(element).getPropertyValue("-webkit-app-region"),
++          ),
++        ),
++      ];
++      return {
++        bars: regions("[data-split-controls]"),
++        controls: regions(
++          "[data-split-controls] button, [data-split-workspace] > [role=separator]",
++        ),
++      };
++    });
++    expect(appRegions).toEqual({ bars: ["drag"], controls: ["no-drag"] });
++    // With the sidebar hidden, the first grip clears the button that brings it back.
++    await browser.locator("[data-sidebar-control] button").click();
++    await expect(browser.locator("[data-sidebar-state=collapsed]").first()).toBeAttached();
++    const clearance = await browser.evaluate(
++      () =>
++        document.querySelector("[data-split-controls] [draggable=true]")!.getBoundingClientRect()
++          .left -
++        document.querySelector("[data-sidebar-control] button")!.getBoundingClientRect().right,
++    );
++    expect(clearance).toBeGreaterThanOrEqual(0);
++    await app.screenshot("split-sidebar-hidden");
++    await browser.locator("[data-sidebar-control] button").click();
++    await expect(browser.locator("[data-sidebar-state=expanded]").first()).toBeAttached();
+     const gripDrag = await browser.evaluate(() => {
+       const grip = document
+         .querySelector("[data-split-controls] [draggable=true]")!

@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:28:44 -0800
+Subject: [PATCH 11/17] Let a dragged thread find the panel under a fading
+ popup
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/components/chat/threadContextDrag.ts  | 21 ++++++++++---------
+ 1 file changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/apps/web/src/components/chat/threadContextDrag.ts b/apps/web/src/components/chat/threadContextDrag.ts
+index c63b0ad458a..0914ae8e2aa 100644
+--- a/apps/web/src/components/chat/threadContextDrag.ts
++++ b/apps/web/src/components/chat/threadContextDrag.ts
+@@ -72,24 +72,25 @@ export function useThreadContextDragGhost(): ThreadContextDragGhost | null {
+ let overTarget: HTMLElement | null = null;
+ let overPane: HTMLElement | null = null;
+ 
++/** Looks through what floats above, as the dragged row's details can still be fading out there. */
++function closestAt(point: { x: number; y: number }, attribute: string): HTMLElement | null {
++  for (const element of document.elementsFromPoint(point.x, point.y)) {
++    const target = element.closest<HTMLElement>(`[${attribute}]`);
++    if (target) return target;
++  }
++  return null;
++}
++
+ function findSplitDropTarget(
+   point: { x: number; y: number },
+   thread: ThreadContextDropRef | undefined,
+ ): HTMLElement | null {
+   if (!thread || isThreadPoppedOut(thread)) return null;
+-  return (
+-    document
+-      .elementFromPoint(point.x, point.y)
+-      ?.closest<HTMLElement>(`[${SPLIT_DROP_ATTRIBUTE}]`) ?? null
+-  );
++  return closestAt(point, SPLIT_DROP_ATTRIBUTE);
+ }
+ 
+ function findDropTarget(point: { x: number; y: number }): HTMLElement | null {
+-  return (
+-    document
+-      .elementFromPoint(point.x, point.y)
+-      ?.closest<HTMLElement>(`[${DROP_TARGET_ATTRIBUTE}]`) ?? null
+-  );
++  return closestAt(point, DROP_TARGET_ATTRIBUTE);
+ }
+ 
+ export function moveThreadContextDrag(

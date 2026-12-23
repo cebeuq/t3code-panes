@@ -1,0 +1,728 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:24:33 -0800
+Subject: [PATCH 10/17] Card the side by side threads of every group, and
+ estimate Gemini's speed
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.tsx           | 16 ++--
+ .../components/chat/tokenSpeed.logic.test.ts  | 24 ++++++
+ .../src/components/chat/tokenSpeed.logic.ts   | 50 +++++++++---
+ .../components/sidebar/SidebarSplitBlock.tsx  | 11 +--
+ .../components/sidebar/SidebarThreadRow.tsx   | 81 +++++++++++--------
+ .../src/components/sidebar/SplitSketch.tsx    | 27 +++++++
+ .../src/components/sidebar/splitLinks.test.ts | 26 ++++--
+ apps/web/src/components/sidebar/splitLinks.ts | 32 ++++++--
+ apps/web/src/splitWorkspace.ts                | 37 ++++++---
+ apps/web/src/splitWorkspaceGeometry.ts        | 26 ++++++
+ scripts/scenarios/split-groups.e2e.ts         | 18 +++--
+ 11 files changed, 258 insertions(+), 90 deletions(-)
+ create mode 100644 apps/web/src/components/sidebar/SplitSketch.tsx
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index c7ef67b77ed..2d6d8f412dd 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -164,10 +164,10 @@ import {
+ } from "../splitWorkspace";
+ import {
+   markSplitRows,
+-  openPanelColors,
+   readSplitLinks,
+   sectionSplitLinks,
+   splitRowAt,
++  splitPanels,
+   splitRowLinks,
+ } from "./sidebar/splitLinks";
+ import { SidebarSplitBlock } from "./sidebar/SidebarSplitBlock";
+@@ -1570,8 +1570,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     [pinnedThreads.map(splitLinkKey), activeThreads.map(splitLinkKey)],
+     splitLinks,
+   );
+-  // A narrow window shows one thread at a time, whose row is already highlighted.
+-  const panelColorByKey = openPanelColors(splitWide ? splitLinks : []);
++  const splitPanelByKey = splitPanels(splitLinks);
+   const [collapsedSplitIds, toggleSplitGroupNow] = useCollapsedSplitGroups();
+   const toggleSplitGroup = useStableCallback(toggleSplitGroupNow);
+   // Project folders order their own rows, so a split has no header there.
+@@ -4320,8 +4319,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           groupTint={
+                             groupTintEnabled ? groupIconColor(outline?.group.icon) : undefined
+                           }
+-                          panelColor={panelColorByKey.get(threadKey)}
+-                          splitColor={splitRowLinkByKey.get(threadKey)?.color}
++                          panelColor={splitPanelByKey.get(threadKey)?.color}
++                          panelCell={splitPanelByKey.get(threadKey)?.cell}
++                          panelCells={splitPanelByKey.get(threadKey)?.cells}
++                          panelPosition={splitRowLinkByKey.get(threadKey)?.panelPosition}
+                           splitPosition={splitRowLinkByKey.get(threadKey)?.position}
+                           splitShown={splitRowLinkByKey.get(threadKey)?.shown}
+                           splitHeaderGroupId={
+@@ -4527,8 +4528,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               sortableId={item.key}
+                               contextDrag={isContextDrag}
+                               members={split.box.map((key) => threadByKey.get(key)!)}
+-                              colors={split.box.map((key) => splitRowLinkByKey.get(key)!.color)}
+-                              open={split.box.map((key) => panelColorByKey.has(key))}
++                              colors={split.box.flatMap(
++                                (key) => splitPanelByKey.get(key)?.color ?? [],
++                              )}
+                               shown={split.shown}
+                               onToggle={toggleSplitGroup}
+                             />,
+diff --git a/apps/web/src/components/chat/tokenSpeed.logic.test.ts b/apps/web/src/components/chat/tokenSpeed.logic.test.ts
+index 8a397a12921..15bfc3f9e40 100644
+--- a/apps/web/src/components/chat/tokenSpeed.logic.test.ts
++++ b/apps/web/src/components/chat/tokenSpeed.logic.test.ts
+@@ -93,6 +93,30 @@ describe("live token speed", () => {
+   });
+ });
+ 
++describe("Gemini token speed", () => {
++  const gemini = { nativeTurnRef: { driver: "antigravity", nativeId: "1", strength: "weak" } };
++
++  it("estimates from the thinking summary, without the text an item opens with", () => {
++    const meter = createLiveTokenSpeed();
++    const thinking = (length: number, seconds: number) =>
++      live(gemini, [reply(length, 0, seconds, { type: "reasoning" })]);
++    meter.observe(thinking(220, 0));
++    expect(meter.read()).toBeNull();
++    meter.observe(thinking(620, 4));
++    expect(meter.read()).toEqual({ tokensPerSecond: 142.5, counted: false });
++  });
++
++  it("leaves out tools that ran under a thought that stayed open", () => {
++    const items = [
++      item("reasoning", 0, 60),
++      item("command_execution", 20, 50),
++      item("assistant_message", 60, 100),
++    ];
++    // The thought ended at 20 s and the command at 50 s: 70 s are the model's.
++    expect(finishedTokenSpeed([turn(gemini)], items)).toBeCloseTo(1_000 / 70);
++  });
++});
++
+ describe("finished token speed", () => {
+   it("leaves out time spent only in tools, counting overlaps once", () => {
+     const items = [
+diff --git a/apps/web/src/components/chat/tokenSpeed.logic.ts b/apps/web/src/components/chat/tokenSpeed.logic.ts
+index d6cd670ce5d..096be13fdb0 100644
+--- a/apps/web/src/components/chat/tokenSpeed.logic.ts
++++ b/apps/web/src/components/chat/tokenSpeed.logic.ts
+@@ -7,6 +7,15 @@ import * as DateTime from "effect/DateTime";
+ 
+ /** Streamed text carries no token count, so it is estimated at the usual four characters each. */
+ const CHARS_PER_TOKEN = 4;
++/**
++ * Antigravity counts nothing until the turn ends, and Gemini mostly thinks between tools. It shows a
++ * summary of that: over 417 finished turns the counted thinking was 5.7 times the summary's tokens,
++ * half of them between 4.9 and 6.5.
++ */
++const GEMINI_THINKING_RATIO = 5.7;
++/** Its summaries arrive a paragraph at a time, a few seconds apart. */
++const MAX_THINKING_GAP_MS = 10_000;
++const THINKING_WINDOW_MS = 10_000;
+ /** Text being written is at the end of the list, give or take tools that run beside it. */
+ const NEWEST_ITEMS = 20;
+ /** A message can stay open through tools; text that took longer than this was not all writing. */
+@@ -28,10 +37,10 @@ interface Step {
+ }
+ 
+ /** Keeps the newest steps that together cover the window. */
+-function pushStep(steps: readonly Step[], step: Step): readonly Step[] {
++function pushStep(steps: readonly Step[], step: Step, windowMs = WINDOW_MS): readonly Step[] {
+   const next = [...steps, step];
+   let total = next.reduce((sum, { ms }) => sum + ms, 0);
+-  while (next.length > 1 && total - next[0]!.ms >= WINDOW_MS) total -= next.shift()!.ms;
++  while (next.length > 1 && total - next[0]!.ms >= windowMs) total -= next.shift()!.ms;
+   return next;
+ }
+ 
+@@ -41,6 +50,9 @@ function stepsSpeed(steps: readonly Step[]): number | null {
+   return steps.reduce((sum, step) => sum + step.tokens, 0) / (ms / 1_000);
+ }
+ 
++const isGemini = (turn: Pick<LiveProjection["providerTurns"][number], "nativeTurnRef">) =>
++  turn.nativeTurnRef?.driver === "antigravity";
++
+ type LiveProjection = Pick<OrchestrationV2ThreadProjection, "providerTurns" | "turnItems">;
+ 
+ /**
+@@ -74,9 +86,10 @@ export function createLiveTokenSpeed() {
+     report = next;
+   };
+ 
+-  const observeText = (item: LiveProjection["turnItems"][number]) => {
+-    // Thinking is left out: what providers show of it is a summary, far shorter than what was written.
+-    if (item.type !== "assistant_message" || !item.startedAt) return;
++  const observeText = (item: LiveProjection["turnItems"][number], gemini: boolean) => {
++    // Other providers' thinking is left out: how much a summary leaves out is unknown there.
++    const thinking = gemini && item.type === "reasoning";
++    if ((item.type !== "assistant_message" && !thinking) || !item.startedAt) return;
+     const known = texts.get(item.id) ?? {
+       length: 0,
+       at: DateTime.toEpochMillis(item.startedAt),
+@@ -85,8 +98,11 @@ export function createLiveTokenSpeed() {
+     if (length <= known.length) return;
+     const at = DateTime.toEpochMillis(item.updatedAt);
+     const ms = at - known.at;
+-    if (ms <= MAX_TEXT_GAP_MS)
+-      estimated = pushStep(estimated, { tokens: (length - known.length) / CHARS_PER_TOKEN, ms });
++    const tokens =
++      ((length - known.length) / CHARS_PER_TOKEN) * (thinking ? GEMINI_THINKING_RATIO : 1);
++    // An item can open with text already in it, which took a time nobody saw.
++    if (ms > 0 && ms <= (gemini ? MAX_THINKING_GAP_MS : MAX_TEXT_GAP_MS))
++      estimated = pushStep(estimated, { tokens, ms }, gemini ? THINKING_WINDOW_MS : WINDOW_MS);
+     texts.set(item.id, { length, at });
+   };
+ 
+@@ -103,7 +119,7 @@ export function createLiveTokenSpeed() {
+       }
+       if (turn.tokenUsage) observeReport(turn.tokenUsage);
+       for (const item of turnItems.slice(-NEWEST_ITEMS))
+-        if (item.providerTurnId === turn.id) observeText(item);
++        if (item.providerTurnId === turn.id) observeText(item, isGemini(turn));
+     },
+     read(): TokenSpeed | null {
+       const exact = stepsSpeed(counted);
+@@ -123,12 +139,24 @@ const isMarker = (item: TurnItem) =>
+   item.type === "user_message" || item.type === "todo_list" || item.type === "checkpoint";
+ 
+ /** Time in the turn when something ran while the agent wrote nothing. */
+-function waitingMs(items: readonly TurnItem[], from: number, to: number): number {
++function waitingMs(items: readonly TurnItem[], from: number, to: number, gemini: boolean): number {
++  // Antigravity keeps a text open until the next one, over the tools it called in between.
++  const toolStarts = gemini
++    ? items.flatMap((item) =>
++        isMarker(item) || isWriting(item) || !item.startedAt
++          ? []
++          : [DateTime.toEpochMillis(item.startedAt)],
++      )
++    : [];
+   const edges = items.flatMap((item) => {
+     if (isMarker(item) || !item.startedAt || !item.completedAt) return [];
+     const start = Math.max(from, DateTime.toEpochMillis(item.startedAt));
+-    const end = Math.min(to, DateTime.toEpochMillis(item.completedAt));
+     const writing = isWriting(item);
++    const end = Math.min(
++      to,
++      DateTime.toEpochMillis(item.completedAt),
++      ...(writing ? toolStarts.filter((toolStart) => toolStart > start) : []),
++    );
+     return end > start
+       ? [
+           { at: start, writing, change: 1 },
+@@ -175,6 +203,6 @@ export function finishedTokenSpeed(
+   if (own.length === 0 || own.some((item) => item.deferredWork !== undefined)) return null;
+   const from = DateTime.toEpochMillis(turn.startedAt);
+   const to = DateTime.toEpochMillis(turn.completedAt);
+-  const ms = to - from - waitingMs(own, from, to);
++  const ms = to - from - waitingMs(own, from, to, isGemini(turn));
+   return ms < MIN_FINAL_MS ? null : usage.outputTokens / (ms / 1_000);
+ }
+diff --git a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+index 566ac7778ba..4190c04ba4b 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+@@ -23,9 +23,8 @@ export function SidebarSplitBlock(props: {
+   sortableId: string;
+   contextDrag: boolean;
+   members: readonly EnvironmentThreadShell[];
++  /** The colors of the members that have a panel. */
+   colors: readonly string[];
+-  /** Which members a panel shows now. */
+-  open: readonly boolean[];
+   shown: boolean;
+   onToggle: (groupId: string) => void;
+ }): ReactNode {
+@@ -60,12 +59,8 @@ export function SidebarSplitBlock(props: {
+         aria-hidden
+         className="pointer-events-none absolute inset-y-1.5 start-0.5 z-20 flex w-1 flex-col gap-0.5"
+       >
+-        {props.colors.map((color, index) => (
+-          <span
+-            key={color}
+-            className={cn("flex-1 rounded-full", !props.open[index] && "opacity-35")}
+-            style={{ background: color }}
+-          />
++        {props.colors.map((color) => (
++          <span key={color} className="flex-1 rounded-full" style={{ background: color }} />
+         ))}
+       </span>
+       <button
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index d8a333d2311..2d55f1754ae 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -43,7 +43,6 @@ import {
+ 
+ import type { TimestampFormat } from "@t3tools/contracts/settings";
+ import {
+-  Columns2Icon,
+   AlarmClockIcon,
+   AlarmClockOffIcon,
+   ArrowRightLeftIcon,
+@@ -173,6 +172,7 @@ import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
+ import { observeVisibleAnimation } from "~/lib/visibleAnimation";
+ import { useThreadHasUnsentDraft } from "../../composerDraftStore";
+ import type { SplitRowPosition } from "./splitLinks";
++import { SplitSketch } from "./SplitSketch";
+ import { SidebarSplitHeader } from "./SidebarSplitHeader";
+ import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
+ 
+@@ -896,10 +896,13 @@ type SidebarThreadRowProps = {
+   activeGroup?: boolean | undefined;
+   /** Outline rows: the group's color, drawn behind the row. */
+   groupTint?: ProjectIconColor | undefined;
+-  /** A split panel shows this thread now: the panel's color. */
++  /** The thread has a panel beside others: its color, its place, and where all of them sit. */
+   panelColor?: string | undefined;
+-  /** Cards linked in a split group: the panel's color, and the row's place in the group's box. */
+-  splitColor?: string | undefined;
++  panelCell?: number | undefined;
++  panelCells?: string | undefined;
++  /** The row's place in the card around its group's side by side threads. */
++  panelPosition?: SplitRowPosition | undefined;
++  /** Cards linked in a split group: the row's place in the group's box. */
+   splitPosition?: SplitRowPosition | undefined;
+   /** The split group is on screen. */
+   splitShown?: boolean | undefined;
+@@ -1318,14 +1321,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+     }
+   };
+ 
+-  // A row being dragged has its own surface.
+-  const panelColor = props.sortable?.isDragging ? undefined : props.panelColor;
+-  const openPanelIcon = panelColor ? (
+-    <span className="flex shrink-0 items-center text-sidebar-foreground">
+-      <Columns2Icon aria-hidden className="size-3.5" />
+-      <span className="sr-only">{gt`Open in a panel`}</span>
+-    </span>
+-  ) : null;
++  // A row being dragged leaves the box until it lands.
++  const dragging = props.sortable?.isDragging === true;
++  const panelPosition = dragging ? undefined : props.panelPosition;
++  const panelSketch =
++    props.panelColor && props.panelCells && props.panelCell !== undefined && !dragging ? (
++      <SplitSketch
++        cells={props.panelCells}
++        cell={props.panelCell}
++        color={props.panelColor}
++        label={gt`Side by side`}
++      />
++    ) : null;
+   const rowSurfaceClassName = cn(
+     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+     variantAction === "unsettle" &&
+@@ -1343,9 +1350,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+     shouldRecede &&
+       (status === "preparing" || status === "working") &&
+       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
+-    // A gradient, so the tint lies over the highlighted and hovered backgrounds.
+-    panelColor &&
+-      "bg-linear-to-b from-(--panel-color)/18 to-(--panel-color)/18 text-sidebar-foreground opacity-100 inset-ring-1 inset-ring-(--panel-color)/55",
+     isFileDragOver && "ring-1 ring-inset ring-primary/70",
+     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
+     props.sortable?.isDragging &&
+@@ -1898,8 +1902,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+   })}rem`;
+   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
+ 
+-  // A row being dragged leaves the box until it lands.
+-  const splitPosition = sortable?.isDragging ? undefined : props.splitPosition;
++  const splitPosition = dragging ? undefined : props.splitPosition;
+ 
+   if (variant !== "card") {
+     const outline = variant === "outline";
+@@ -1989,8 +1992,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+                     : "sidebar-row-slim"
+               }
+               aria-busy={isRegeneratingTitle || undefined}
+-              data-open-panel={panelColor ? "" : undefined}
+-              style={panelColor ? ({ "--panel-color": panelColor } as CSSProperties) : undefined}
++              data-split-panel={panelSketch ? "" : undefined}
+               className={cn(
+                 rowSurfaceClassName,
+                 outline && skipOffscreenClassName,
+@@ -2042,7 +2044,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+             ) : null}
+             {pinIndicator}
+             {hostPressureIcon}
+-            {openPanelIcon}
++            {panelSketch}
+             {multiline || !shows("terminals") ? null : terminalStatusIcon}
+             {multiline || !shows("issues") ? null : issueBadge}
+             {isRegeneratingTitle ? (
+@@ -2239,16 +2241,30 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           onToggle={props.onSplitToggle}
+         />
+       ) : null}
+-      {splitPosition ? (
+-        <span
+-          aria-hidden
+-          className={cn(
+-            "pointer-events-none absolute bottom-1.5 start-0.5 z-20 w-1 rounded-full bg-(--split-color)",
+-            props.splitHeaderGroupId ? "top-8.5" : "top-1.5",
+-            !panelColor && "opacity-35",
+-          )}
+-          style={{ "--split-color": props.splitColor } as CSSProperties}
+-        />
++      {splitPosition && panelPosition ? (
++        <>
++          <span
++            aria-hidden
++            className={cn(
++              "pointer-events-none absolute inset-x-0.5 border-x border-sidebar-foreground/20 bg-sidebar-foreground/8",
++              props.splitHeaderGroupId ? "top-7.5" : "-top-px",
++              panelPosition === "first" || panelPosition === "only"
++                ? "rounded-t-md border-t"
++                : "border-t border-t-sidebar-foreground/12",
++              panelPosition === "last" || panelPosition === "only"
++                ? "bottom-0.5 rounded-b-md border-b"
++                : "bottom-0",
++            )}
++          />
++          <span
++            aria-hidden
++            className={cn(
++              "pointer-events-none absolute bottom-2 start-1.25 z-20 w-0.75 rounded-full bg-(--split-color)",
++              props.splitHeaderGroupId ? "top-9" : "top-2",
++            )}
++            style={{ "--split-color": props.panelColor } as CSSProperties}
++          />
++        </>
+       ) : null}
+       <ThreadHoverCardTrigger
+         card={detailsTooltip}
+@@ -2264,8 +2280,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+             aria-current={accessibility.current}
+             data-testid="sidebar-row-card"
+             aria-busy={isRegeneratingTitle || undefined}
+-            data-open-panel={panelColor ? "" : undefined}
+-            style={panelColor ? ({ "--panel-color": panelColor } as CSSProperties) : undefined}
++            data-split-panel={panelSketch ? "" : undefined}
+             className={rowSurfaceClassName}
+             onClick={handleClick}
+             onPointerEnter={intentPrefetch.onPointerEnter}
+@@ -2308,7 +2323,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+               {hostPressureIcon}
+               {renderLine("top", topTokens.slice(leadingTopTokens))}
+             </div>
+-            {openPanelIcon}
++            {panelSketch}
+             {sortable?.isDragging ? (
+               dragDestination
+             ) : (
+diff --git a/apps/web/src/components/sidebar/SplitSketch.tsx b/apps/web/src/components/sidebar/SplitSketch.tsx
+new file mode 100644
+index 00000000000..361c4187a58
+--- /dev/null
++++ b/apps/web/src/components/sidebar/SplitSketch.tsx
+@@ -0,0 +1,27 @@
++import type { SplitCell } from "../../splitWorkspaceGeometry";
++
++/** A small drawing of a group's panels, with one of them filled in its color. */
++export function SplitSketch(props: { cells: string; cell: number; color: string; label: string }) {
++  const cells = JSON.parse(props.cells) as readonly SplitCell[];
++  return (
++    <svg
++      role="img"
++      aria-label={props.label}
++      viewBox="0 0 20 16"
++      className="h-3 w-3.75 shrink-0 text-sidebar-foreground"
++    >
++      {cells.map(([x, y, width, height], index) => (
++        <rect
++          key={`${x}:${y}`}
++          x={x * 20 + 0.75}
++          y={y * 16 + 0.75}
++          width={width * 20 - 1.5}
++          height={height * 16 - 1.5}
++          rx={1.5}
++          fill={index === props.cell ? props.color : "currentColor"}
++          opacity={index === props.cell ? 1 : 0.25}
++        />
++      ))}
++    </svg>
++  );
++}
+diff --git a/apps/web/src/components/sidebar/splitLinks.test.ts b/apps/web/src/components/sidebar/splitLinks.test.ts
+index dc08b0d7e66..1f659d28cc8 100644
+--- a/apps/web/src/components/sidebar/splitLinks.test.ts
++++ b/apps/web/src/components/sidebar/splitLinks.test.ts
+@@ -2,12 +2,13 @@ import { describe, expect, it } from "vite-plus/test";
+ 
+ import type { SplitLink } from "../../splitWorkspace";
+ import { splitColorCss } from "../../splitColors";
+-import { clusterSplitLinks, openPanelColors, sectionSplitLinks, splitRowLinks } from "./splitLinks";
++import { clusterSplitLinks, splitPanels, sectionSplitLinks, splitRowLinks } from "./splitLinks";
+ 
+-const link = (groupId: string, keys: readonly string[], shown = false): SplitLink => ({
++const link = (groupId: string, keys: readonly string[], shown = false, cells = 0): SplitLink => ({
+   groupId,
+   shown,
+-  members: keys.map((key, color) => ({ key, color, open: shown && color < 2 })),
++  cells: Array.from({ length: cells }, (_, index) => [index / cells, 0, 1 / cells, 1] as const),
++  members: keys.map((key, color) => ({ key, color, cell: color < cells ? color : null })),
+ });
+ 
+ describe("split links", () => {
+@@ -29,11 +30,20 @@ describe("split links", () => {
+     expect(sections).toEqual({ pinned: ["q", "a", "p", "b"], active: ["c", "d", "x"] });
+   });
+ 
+-  it("colors only the threads that a panel shows", () => {
+-    const links = [link("one", ["a", "b", "c"], true), link("two", ["d", "e"])];
+-    expect([...openPanelColors(links)]).toEqual([
+-      ["a", splitColorCss(0)],
+-      ["b", splitColorCss(1)],
++  it("marks the threads that have a panel, on screen or not", () => {
++    const links = [link("one", ["a", "b", "c"], false, 2), link("two", ["d", "e"], true)];
++    const cells = "[[0,0,0.5,1],[0.5,0,0.5,1]]";
++    expect([...splitPanels(links)]).toEqual([
++      ["a", { color: splitColorCss(0), cell: 0, cells }],
++      ["b", { color: splitColorCss(1), cell: 1, cells }],
++    ]);
++    const rows = splitRowLinks([["a", "b", "c", "d", "e"]], links);
++    expect([...rows.values()].map((row) => row.panelPosition)).toEqual([
++      "first",
++      "last",
++      undefined,
++      undefined,
++      undefined,
+     ]);
+   });
+ 
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index 8ac91fb2faa..810e2d661e4 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -11,6 +11,8 @@ export interface SplitRowLink {
+   readonly box: readonly string[];
+   readonly color: string;
+   readonly position: SplitRowPosition;
++  /** The row's place among the box's threads that have a panel. */
++  readonly panelPosition: SplitRowPosition | undefined;
+   readonly shown: boolean;
+ }
+ 
+@@ -75,17 +77,29 @@ export function sectionSplitLinks<T>(
+   };
+ }
+ 
+-/** The color of each thread that a panel shows now. */
+-export function openPanelColors(links: readonly SplitLink[]): ReadonlyMap<string, string> {
++export interface SplitPanel {
++  readonly color: string;
++  readonly cell: number;
++  /** The group's cells as JSON, which keeps a row's props equal between renders. */
++  readonly cells: string;
++}
++
++/** Each thread that has a panel beside others in its group, whether the group is on screen or not. */
++export function splitPanels(links: readonly SplitLink[]): ReadonlyMap<string, SplitPanel> {
+   return new Map(
+-    links.flatMap((link) =>
+-      link.members.flatMap(({ key, color, open }) =>
+-        open ? [[key, splitColorCss(color)] as const] : [],
++    links.flatMap(({ cells, members }) =>
++      members.flatMap(({ key, color, cell }) =>
++        cell === null
++          ? []
++          : [[key, { color: splitColorCss(color), cell, cells: JSON.stringify(cells) }] as const],
+       ),
+     ),
+   );
+ }
+ 
++const rowPosition = (above: boolean, below: boolean): SplitRowPosition =>
++  above ? (below ? "middle" : "last") : below ? "first" : "only";
++
+ /** How each listed thread of a group draws. A run of neighbours in one section shares one box. */
+ export function splitRowLinks(
+   sections: ReadonlyArray<ReadonlyArray<string | null>>,
+@@ -105,13 +119,19 @@ export function splitRowLinks(
+         other != null && linkByKey.get(other)?.link === own.link;
+       const above = joins(keys[index - 1]);
+       const below = joins(keys[index + 1]);
++      const joinsPanel = (other: string | null | undefined) =>
++        joins(other) && linkByKey.get(other!)?.member.cell !== null;
+       if (!above) box = [];
+       box.push(key);
+       rows.set(key, {
+         groupId: own.link.groupId,
+         box,
+         color: splitColorCss(own.member.color),
+-        position: above ? (below ? "middle" : "last") : below ? "first" : "only",
++        position: rowPosition(above, below),
++        panelPosition:
++          own.member.cell === null
++            ? undefined
++            : rowPosition(joinsPanel(keys[index - 1]), joinsPanel(keys[index + 1])),
+         shown: own.link.shown,
+       });
+     }
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index 34f090913e7..dc402f0412f 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -21,6 +21,8 @@ import {
+   type SplitPlacement,
+   type SplitTree,
+   SplitTreeSchema,
++  type SplitCell,
++  sketchSplitTree,
+   splitRatio,
+   splitTreePanes,
+ } from "./splitWorkspaceGeometry";
+@@ -347,11 +349,13 @@ export interface SplitLink {
+   readonly groupId: string;
+   /** One of the group's threads is on screen. */
+   readonly shown: boolean;
+-  /** Thread keys, open panels first, each with its color and whether a panel shows it now. */
++  /** Where the group's panels sit side by side. Empty with fewer than two. */
++  readonly cells: readonly SplitCell[];
++  /** Thread keys, panels first, each with its color and which of the cells it has. */
+   readonly members: ReadonlyArray<{
+     readonly key: string;
+     readonly color: number;
+-    readonly open: boolean;
++    readonly cell: number | null;
+   }>;
+ }
+ 
+@@ -395,16 +399,25 @@ export function useCollapsedSplitGroups() {
+ export function useSplitLinksSnapshot(): string {
+   return useSyncExternalStore(subscribeSplitGroups, () => {
+     const { panes } = readSplitLayout();
+-    const openKeys = new Set(panes.map((pane) => splitTargetKey(pane.target)));
+-    const links: SplitLink[] = readSplitGroups().map((group) => ({
+-      groupId: group.groupId!,
+-      shown: panes.some((pane) => findSplitMember(group, splitTargetKey(pane.target))),
+-      members: splitMembers(group).map(({ target, color }) => ({
+-        key: splitTargetKey(target),
+-        color: color ?? 0,
+-        open: openKeys.has(splitTargetKey(target)),
+-      })),
+-    }));
++    const links: SplitLink[] = readSplitGroups().map((group) => {
++      const tree = group.panes.length > 1 ? layoutSplitTree(group) : null;
++      const order = tree ? splitTreePanes(tree) : [];
++      const paneIds = new Map(group.panes.map((pane) => [splitTargetKey(pane.target), pane.id]));
++      const cellOf = (key: string) => {
++        const cell = order.indexOf(paneIds.get(key) ?? "");
++        return cell < 0 ? null : cell;
++      };
++      return {
++        groupId: group.groupId!,
++        shown: panes.some((pane) => findSplitMember(group, splitTargetKey(pane.target))),
++        cells: tree ? sketchSplitTree(tree) : [],
++        members: splitMembers(group).map(({ target, color }) => ({
++          key: splitTargetKey(target),
++          color: color ?? 0,
++          cell: cellOf(splitTargetKey(target)),
++        })),
++      };
++    });
+     return JSON.stringify(links);
+   });
+ }
+diff --git a/apps/web/src/splitWorkspaceGeometry.ts b/apps/web/src/splitWorkspaceGeometry.ts
+index 79bb96e8f0e..0a498dcb915 100644
+--- a/apps/web/src/splitWorkspaceGeometry.ts
++++ b/apps/web/src/splitWorkspaceGeometry.ts
+@@ -197,6 +197,32 @@ export function splitGeometry(tree: SplitTree | null) {
+   return { panes, dividers };
+ }
+ 
++/** Left, top, width and height, each a fraction of the workspace. */
++export type SplitCell = readonly [x: number, y: number, width: number, height: number];
++
++/** Where each panel sits, in the order of `splitTreePanes`, as if every divider were centered. */
++export function sketchSplitTree(tree: SplitTree): readonly SplitCell[] {
++  const tracks = (node: SplitTree, axis: SplitAxis): number =>
++    "pane" in node || node.axis !== axis ? 1 : tracks(node.first, axis) + tracks(node.second, axis);
++  const even = (node: SplitTree): SplitTree =>
++    "pane" in node
++      ? node
++      : {
++          ...node,
++          ratio:
++            tracks(node.first, node.axis) /
++            (tracks(node.first, node.axis) + tracks(node.second, node.axis)),
++          first: even(node.first),
++          second: even(node.second),
++        };
++  const round = (value: number) => Math.round(value * 1_000) / 1_000;
++  const { panes } = splitGeometry(even(tree));
++  return splitTreePanes(tree).map((id) => {
++    const { x, y, width, height } = panes.get(id)!;
++    return [round(x), round(y), round(width), round(height)];
++  });
++}
++
+ export type SplitDirection = "left" | "right" | "up" | "down";
+ 
+ /**
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index bed7e95ee50..0aa315d414f 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -66,11 +66,11 @@ test(
+         ]),
+       );
+ 
+-    // The titles of the rows marked as open in a panel.
++    // The titles of the rows marked as side by side with others.
+     const marked = () =>
+       browser.evaluate(
+         (names) =>
+-          [...document.querySelectorAll("[data-open-panel]")]
++          [...document.querySelectorAll("[data-split-panel]")]
+             .map((item) => names.find((name) => item.textContent?.includes(name)) ?? "")
+             .toSorted(),
+         ["Alpha", "Bravo", "Charlie", "Delta", "Loner"],
+@@ -99,6 +99,11 @@ test(
+     expect(linked).toHaveLength(4);
+     expect(linked.map(([, place]) => place)).toEqual(["first", "last", "first", "last"]);
+     await app.screenshot("split-groups-two");
++    // Both groups show their panels, also the one that is off screen and while neither is.
++    await expect.poll(marked).toEqual(["Alpha", "Bravo", "Charlie", "Delta"]);
++    await row(loner.threadId).click();
++    await expect(panels).toHaveCount(1);
++    await expect.poll(marked).toEqual(["Alpha", "Bravo", "Charlie", "Delta"]);
+ 
+     // Any member brings its whole group back.
+     await row(bravo.threadId).click();
+@@ -115,7 +120,7 @@ test(
+         );
+         const rowColors = ids.map((id) =>
+           document
+-            .querySelector<HTMLElement>(`[data-thread-item$=":${id}"] > span`)!
++            .querySelector<HTMLElement>(`[data-thread-item$=":${id}"] > span[style]`)!
+             .style.getPropertyValue("--split-color"),
+         );
+         const outlines = [
+@@ -202,8 +207,11 @@ test(
+     await browser.reload();
+     await expect(browser.locator("[data-split-link]")).toHaveCount(5);
+     expect(await groupOf(loner.threadId)).toEqual(three);
+-    await expect.poll(marked).toEqual(["Alpha", "Bravo"]);
++    await expect.poll(marked).toEqual(["Alpha", "Bravo", "Charlie", "Delta"]);
+     await app.screenshot("split-groups-dragged-in");
++    await browser.emulateMedia({ colorScheme: "dark" });
++    await app.screenshot("split-groups-dark");
++    await browser.emulateMedia({ colorScheme: "light" });
+     await chooseFromMenu(loner.threadId, "Ungroup");
+     await expect(browser.locator("[data-split-link]")).toHaveCount(4);
+     await expect(panels).toHaveCount(2);
+@@ -257,7 +265,7 @@ test(
+     const [shown] = await titles();
+     const [open, shut] = shown === "Alpha" ? [alpha, bravo] : [bravo, alpha];
+     await expect(browser.locator("[data-split-tint]")).toHaveCount(1);
+-    await expect.poll(marked).toEqual([shown!]);
++    await expect.poll(marked).toEqual(["Charlie", "Delta"]);
+     await app.screenshot("split-groups-panel-closed");
+     await row(shut.threadId).click();
+     await expect(panels).toHaveCount(1);

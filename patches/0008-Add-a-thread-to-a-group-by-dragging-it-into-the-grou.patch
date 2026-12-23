@@ -1,0 +1,550 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:13:04 -0800
+Subject: [PATCH 08/17] Add a thread to a group by dragging it into the group's
+ box
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.drag.ts       |  3 +
+ apps/web/src/components/Sidebar.tsx           | 71 +++++++++++++++-
+ .../src/components/chat/SplitWorkspace.tsx    | 29 ++++++-
+ .../components/sidebar/SidebarSplitBlock.tsx  |  2 +-
+ .../components/sidebar/SidebarThreadRow.tsx   |  2 +-
+ apps/web/src/components/sidebar/splitLinks.ts | 24 ++++++
+ apps/web/src/splitWorkspace.test.ts           | 37 +++++++++
+ apps/web/src/splitWorkspace.ts                | 57 +++++++++++++
+ scripts/scenarios/split-groups.e2e.ts         | 83 ++++++++++++++++---
+ 9 files changed, 293 insertions(+), 15 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.drag.ts b/apps/web/src/components/Sidebar.drag.ts
+index 0235b717ca4..8cab2e68de0 100644
+--- a/apps/web/src/components/Sidebar.drag.ts
++++ b/apps/web/src/components/Sidebar.drag.ts
+@@ -107,6 +107,8 @@ export function createSidebarCollisionDetection(
+   options: {
+     items?: readonly SidebarListItem[];
+     activationY?: number | null;
++    /** The pointer is over something that takes the drop itself, so nothing sorts. */
++    claimed?: ((point: { x: number; y: number }) => boolean) | undefined;
+   } = {},
+ ): CollisionDetection {
+   const validity = new Map<string, boolean>();
+@@ -170,6 +172,7 @@ export function createSidebarCollisionDetection(
+         }
+       }
+     }
++    if (pointer && options.claimed?.(pointer)) return [{ id: active.id }];
+     nearest ??= closestCenter(args)[0]?.id;
+     if (nearest === undefined) return [];
+     if (nearest === active.id) return [{ id: nearest }];
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 447addbe4a0..1ded5bbdfa2 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -154,6 +154,7 @@ import {
+   SPLIT_JUMP_EVENT,
+   SPLIT_OPEN_EVENT,
+   SPLIT_WORKSPACE_QUERY,
++  joinSavedSplitGroup,
+   startSplitDraftDrag,
+   type SplitLink,
+   useSplitWorkspacePreference,
+@@ -161,7 +162,13 @@ import {
+   useSplitPaneKeys,
+   useCollapsedSplitGroups,
+ } from "../splitWorkspace";
+-import { readSplitLinks, sectionSplitLinks, splitRowLinks } from "./sidebar/splitLinks";
++import {
++  markSplitRows,
++  readSplitLinks,
++  sectionSplitLinks,
++  splitRowAt,
++  splitRowLinks,
++} from "./sidebar/splitLinks";
+ import { SidebarSplitBlock } from "./sidebar/SidebarSplitBlock";
+ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+ import { useLocalStorage } from "../hooks/useLocalStorage";
+@@ -1233,6 +1240,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   } | null>(null);
+   const dragSensorRef = useRef<SidebarPointerSensor | null>(null);
+   const contextDragKeyRef = useRef<string | null>(null);
++  const splitJoinGroupRef = useRef<string | null>(null);
+   const folderMoveRowRef = useRef<HTMLElement | null>(null);
+   const dragScrollRef = useRef<{
+     readonly viewport: Element;
+@@ -2063,6 +2071,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       }
+     })();
+   };
++  // As any drag out of Pinned, this asks no confirmation.
++  const attemptUnpinDropped = (threadRef: ScopedThreadRef) => {
++    void (async () => {
++      const result = await unpinThread(threadRef);
++      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
++        const error = squashAtomCommandFailure(result);
++        toastManager.add(
++          stackedThreadToast({
++            type: "error",
++            title: gt`Failed to unpin thread`,
++            description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
++          }),
++        );
++      }
++    })();
++  };
+   const attemptUnsnooze = (threadRef: ScopedThreadRef) => {
+     void (async () => {
+       const result = await unsnoozeThread(threadRef);
+@@ -2109,6 +2133,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     };
+   };
+ 
++  const splitGroupOf = useStableCallback((key: string) => splitRowLinkByKey.get(key)?.groupId);
++  const joinSplitGroupByDrop = useStableCallback((key: string, row: string, groupId: string) => {
++    const thread = threadByKey.get(key);
++    if (!thread) return;
++    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
++    const from = sectionByThreadKey.get(key);
++    joinSavedSplitGroup(groupId, threadRef);
++    if (from === "settled") attemptUnsettle(threadRef);
++    else if (from === "snoozed") attemptUnsnooze(threadRef);
++    // A pinned thread would take the whole group to Pinned.
++    if (thread.pinnedAt != null && sectionByThreadKey.get(row) === "active")
++      attemptUnpinDropped(threadRef);
++  });
+   const attachTreeRef = (node: HTMLUListElement) => {
+     const detachMotion = attachListMotionRef(node);
+     const detachTree = attachSidebarTree(node);
+@@ -2132,6 +2169,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     dragScrollRef.current = null;
+     endThreadContextDrag();
+     showFolderMoveTarget(null);
++    showSplitJoinTarget(null);
+     if (started) {
+       listMotionRef.current?.release(scroll && !scroll.outside ? scroll.labelHeight : 0);
+       setDragState(null);
+@@ -2206,6 +2244,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     const bounds = (threadListRef.current ?? searchResultsListRef.current)?.getBoundingClientRect();
+     return bounds !== undefined && (point.x < bounds.left || point.x > bounds.right);
+   };
++  // The split group whose box the pointer is over, unless the dragged thread is in it already.
++  const resolveSplitJoin = (point: { x: number; y: number }) => {
++    const key = contextDragKeyRef.current;
++    const list = threadListRef.current;
++    if (key === null || !list || !threadByKeyRef.current.has(key)) return null;
++    if (pointerOutsideThreadList(point)) return null;
++    const row = splitRowAt(list, point);
++    const groupId = row === null ? undefined : splitGroupOf(row);
++    if (row === null || groupId === undefined || groupId === splitGroupOf(key)) return null;
++    return { key, row, groupId };
++  };
++  const showSplitJoinTarget = (groupId: string | null) => {
++    if (splitJoinGroupRef.current === groupId) return;
++    splitJoinGroupRef.current = groupId;
++    markSplitRows(
++      threadListRef.current,
++      (row) => groupId !== null && splitGroupOf(row) === groupId,
++    );
++  };
+   // The path out of the list often crosses dnd-kit's edge zone, which autoscrolls the sidebar.
+   const restoreDragScroll = () => {
+     const scroll = dragScrollRef.current;
+@@ -2228,6 +2285,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     else updateDragState();
+     const folderMove = contextDrag ? null : resolveFolderMove(point);
+     showFolderMoveTarget(folderMove?.row ?? null);
++    showSplitJoinTarget(
++      contextDrag || folderMove ? null : (resolveSplitJoin(point)?.groupId ?? null),
++    );
+     if (!contextDrag) {
+       if (scroll?.outside) {
+         scroll.outside = false;
+@@ -2269,6 +2329,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       );
+       return true;
+     }
++    const join = resolveSplitJoin(point);
++    if (join) {
++      joinSplitGroupByDrop(join.key, join.row, join.groupId);
++      return true;
++    }
+     if (!pointerOutsideThreadList(point)) return false;
+     restoreDragScroll();
+     dropThreadContext(point, contextDragThreads());
+@@ -2294,6 +2359,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     snoozedThreadKeysRef.current = snoozedThreadKeys;
+     sectionByThreadKeyRef.current = sectionByThreadKey;
+   });
++  const isOverSplitGroup = useStableCallback(
++    (point: { x: number; y: number }) => resolveSplitJoin(point) !== null,
++  );
+   const startActionSweep = useStableCallback(
+     (threadRef: ScopedThreadRef, action: SidebarSweepAction, event: PointerEvent) => {
+       const originKey = scopedThreadKey(threadRef);
+@@ -2823,6 +2891,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       : createSidebarCollisionDetection((id) => planDrop(draggedKey, id) !== null, {
+           items: sidebarListItems,
+           activationY: dragActivationY ?? null,
++          claimed: isOverSplitGroup,
+         });
+   const handleThreadDragEnd = (event: DragEndEvent) => {
+     if (projectFolders !== null) return;
+diff --git a/apps/web/src/components/chat/SplitWorkspace.tsx b/apps/web/src/components/chat/SplitWorkspace.tsx
+index f8bb1890dc3..97804edc78d 100644
+--- a/apps/web/src/components/chat/SplitWorkspace.tsx
++++ b/apps/web/src/components/chat/SplitWorkspace.tsx
+@@ -39,6 +39,9 @@ import {
+   useSplitWorkspaceInactiveDim,
+   saveSplitLayout,
+   SPLIT_DETACH_EVENT,
++  SPLIT_JOIN_EVENT,
++  type SplitJoin,
++  followSplitJoin,
+   SPLIT_DROP_ATTRIBUTE,
+   SPLIT_DROP_EVENT,
+   SPLIT_JUMP_EVENT,
+@@ -376,6 +379,18 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     const next = pane ? withoutSplitGroup(current) : removeSplitMember(current, key);
+     if (next !== current) updateLayout(next);
+   });
++  const followJoin = useStableCallback((event: Event) => {
++    const { group, target: joined } = (event as CustomEvent<SplitJoin>).detail;
++    const current = latest.current;
++    const pane = findSplitPane(current, joined, resolveTarget);
++    if (pane && current.panes.length > 1) {
++      // Its panel sits in the group it left.
++      if (current.groupId !== group.groupId) close(pane.id, "ungroup");
++      return;
++    }
++    const next = followSplitJoin(current, group, joined, resolveTarget);
++    if (next !== current) updateLayout(next);
++  });
+   const maximize = useStableCallback((id: string) => {
+     activate(id);
+     setMaximized((current) => (current === id ? null : id));
+@@ -515,6 +530,7 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     window.addEventListener(SPLIT_OPEN_EVENT, open);
+     window.addEventListener(SPLIT_JUMP_EVENT, jump);
+     window.addEventListener(SPLIT_DETACH_EVENT, detach);
++    window.addEventListener(SPLIT_JOIN_EVENT, followJoin);
+     window.addEventListener("keydown", focusNeighbor, true);
+     window.addEventListener(SPLIT_NEW_THREAD_EVENT, requestNewThread);
+     window.addEventListener("dragend", nativeEnd);
+@@ -526,13 +542,24 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+       window.removeEventListener(SPLIT_OPEN_EVENT, open);
+       window.removeEventListener(SPLIT_JUMP_EVENT, jump);
+       window.removeEventListener(SPLIT_DETACH_EVENT, detach);
++      window.removeEventListener(SPLIT_JOIN_EVENT, followJoin);
+       window.removeEventListener("keydown", focusNeighbor, true);
+       window.removeEventListener(SPLIT_NEW_THREAD_EVENT, requestNewThread);
+       window.removeEventListener("dragend", nativeEnd);
+       element?.removeEventListener(SPLIT_PREVIEW_EVENT, sidebarPoint);
+       element?.removeEventListener(SPLIT_DROP_EVENT, externalDrop);
+     };
+-  }, [add, detach, externalDrop, focusNeighbor, jump, nativeEnd, requestNewThread, sidebarPoint]);
++  }, [
++    add,
++    detach,
++    externalDrop,
++    focusNeighbor,
++    followJoin,
++    jump,
++    nativeEnd,
++    requestNewThread,
++    sidebarPoint,
++  ]);
+ 
+   return (
+     <SidebarInset className="h-svh min-h-0 overflow-hidden md:h-dvh" inert={background}>
+diff --git a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+index 4495b9f2f0f..0ea64eade58 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+@@ -43,7 +43,7 @@ export function SidebarSplitBlock(props: {
+       data-thread-item={props.sortableId}
+       data-split-block={props.groupId}
+       className={cn(
+-        "relative mb-1 shrink-0 list-none rounded-lg border p-0.5",
++        "relative mb-1 shrink-0 list-none rounded-lg border p-0.5 data-split-over:border-primary/70 data-split-over:bg-primary/12",
+         props.shown
+           ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
+           : "border-sidebar-foreground/15 bg-sidebar-foreground/3",
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 79d53a7fdcc..489b6f9d3c6 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -2196,7 +2196,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+         splitPosition &&
+           cn(
+             // Paint stops at the row, so linked rows overlap the list gap to share one box.
+-            "relative border-x px-0.5",
++            "relative border-x px-0.5 data-split-over:border-primary/70 data-split-over:bg-primary/12",
+             props.splitShown
+               ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
+               : "border-sidebar-foreground/15 bg-sidebar-foreground/3",
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index 15e5b68234e..2924daa34df 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -107,3 +107,27 @@ export function splitRowLinks(
+   }
+   return rows;
+ }
++
++const SPLIT_ROWS = "[data-split-link], [data-split-block]";
++/** How far inside a group's box a dragged thread joins it. The edges still sort past the box. */
++const JOIN_EDGE = 8;
++
++/** The boxed row at a point. Rows shift while they sort, so this reads their resting places. */
++export function splitRowAt(list: HTMLElement, point: { y: number }): string | null {
++  const bounds = list.getBoundingClientRect();
++  const scale = list.offsetHeight > 0 ? bounds.height / list.offsetHeight : 1;
++  const y = (point.y - bounds.top) / scale;
++  const row = [...list.querySelectorAll<HTMLElement>(SPLIT_ROWS)].find((item) => {
++    const place = item.dataset.splitBlock ? "only" : item.dataset.splitLink;
++    const top = item.offsetTop + (place === "first" || place === "only" ? JOIN_EDGE : 0);
++    const edge = place === "last" || place === "only" ? JOIN_EDGE : 0;
++    return y >= top && y < item.offsetTop + item.offsetHeight - edge;
++  });
++  return row?.dataset.threadItem ?? null;
++}
++
++/** Highlights the boxed rows a dragged thread would join. */
++export function markSplitRows(list: HTMLElement | null, isTarget: (row: string) => boolean) {
++  for (const item of list?.querySelectorAll<HTMLElement>(SPLIT_ROWS) ?? [])
++    item.toggleAttribute("data-split-over", isTarget(item.dataset.threadItem ?? ""));
++}
+diff --git a/apps/web/src/splitWorkspace.test.ts b/apps/web/src/splitWorkspace.test.ts
+index ad8face4f2c..45dc579f456 100644
+--- a/apps/web/src/splitWorkspace.test.ts
++++ b/apps/web/src/splitWorkspace.test.ts
+@@ -3,8 +3,10 @@ import { describe, expect, it } from "vite-plus/test";
+ 
+ import { DraftId } from "./composerDraftStore";
+ import {
++  addSplitMember,
+   closeSplitPane,
+   emptySplitLayout,
++  followSplitJoin,
+   joinSplitGroup,
+   layoutSplitTree,
+   moveSplitPane,
+@@ -204,6 +206,41 @@ describe("split workspace", () => {
+     expect(recordSplitGroup(groups, one)).toEqual([]);
+   });
+ 
++  it("adds a dropped thread to a group and moves it out of its old one", () => {
++    const keys = (layout: SplitLayout | undefined) =>
++      [...(layout?.panes ?? []), ...(layout?.closed ?? [])].map(({ target }) =>
++        splitTargetKey(target),
++      );
++    const key = (id: string) => splitTargetKey(server(id));
++    const pair = (a: string, b: string) =>
++      openSplitPane(
++        navigateSplitLayout(emptySplitLayout, server(a), identity),
++        server(b),
++        identity,
++      );
++    const [one, two] = [pair("a", "b"), pair("c", "d")];
++    const groups = recordSplitGroup(recordSplitGroup([], one), two);
++
++    const joined = addSplitMember(two, server("a"));
++    expect(joined.panes).toBe(two.panes);
++    expect(keys(joined)).toEqual([key("c"), key("d"), key("a")]);
++    expect(addSplitMember(joined, server("a"))).toBe(joined);
++    // A pair that gives one up is no group any more.
++    expect(recordSplitGroup(groups, joined).map(keys)).toEqual([[key("c"), key("d"), key("a")]]);
++
++    // The group on screen gains it, and the panels stay as they are.
++    expect(followSplitJoin(two, joined, server("a"), identity)).toEqual(joined);
++    expect(followSplitJoin(joined, joined, server("a"), identity)).toBe(joined);
++    // Shown alone, it takes its new color.
++    const alone = navigateSplitLayout(emptySplitLayout, server("a"), identity);
++    expect(followSplitJoin(alone, joined, server("a"), identity).panes[0]?.color).toBe(
++      joined.closed?.[0]?.color,
++    );
++    // Another layout is left alone.
++    const other = pair("x", "y");
++    expect(followSplitJoin(other, joined, server("a"), identity)).toBe(other);
++  });
++
+   it("turns a layout saved before groups existed into one", () => {
+     const { groupId: _groupId, ...saved } = openSplitPane(
+       navigateSplitLayout(emptySplitLayout, server("a"), identity),
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index b607659058c..0473fe0c121 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -250,6 +250,43 @@ export function removeSplitMember(layout: SplitLayout, key: string): SplitLayout
+   return withSplitGroup({ ...rest, ...(others.length > 0 ? { closed: others } : {}) });
+ }
+ 
++/** Puts a thread in a group without opening a panel for it. */
++export function addSplitMember(
++  group: SplitLayout,
++  target: Extract<ThreadRouteTarget, { kind: "server" }>,
++  usedColors?: ReadonlySet<number>,
++): SplitLayout {
++  if (findSplitMember(group, splitTargetKey(target))) return group;
++  const taken = splitMembers(group).flatMap((member) => member.color ?? []);
++  const color = pickSplitColor(taken, usedColors);
++  return { ...group, closed: [...(group.closed ?? []), { target, color }] };
++}
++
++/**
++ * The layout on screen after `target` joined `group`: the group itself gains the thread, a thread
++ * shown alone takes its new color, and any other group gives the thread up.
++ */
++export function followSplitJoin(
++  layout: SplitLayout,
++  group: SplitLayout,
++  target: ThreadRouteTarget,
++  resolve: Resolve,
++): SplitLayout {
++  const key = splitTargetKey(target);
++  const member = group.closed?.find((candidate) => splitTargetKey(candidate.target) === key);
++  if (!member) return layout;
++  if (layout.groupId !== undefined && layout.groupId === group.groupId)
++    return findSplitMember(layout, key, resolve)
++      ? layout
++      : { ...layout, closed: [...(layout.closed ?? []), member] };
++  const pane = findSplitPane(layout, target, resolve);
++  if (pane && layout.panes.length === 1) {
++    const alone = withoutSplitGroup(layout);
++    return { ...alone, panes: alone.panes.map((own) => ({ ...own, color: member.color })) };
++  }
++  return removeSplitMember(layout, pane ? splitTargetKey(pane.target) : key);
++}
++
+ /**
+  * Stores `layout` in place of its group. A thread is in one group at a time, so the other groups
+  * give up its threads, and a group left with one thread is gone. A layout with no group leaves the
+@@ -621,6 +658,26 @@ export function detachSplitThread(key: string) {
+   if (!handled) removeFromSplitGroups(key);
+ }
+ 
++export const SPLIT_JOIN_EVENT = "t3code:split-join";
++export interface SplitJoin {
++  readonly group: SplitLayout;
++  readonly target: Extract<ThreadRouteTarget, { kind: "server" }>;
++}
++
++/** Moves a thread into a saved group, out of the one it was in. */
++export function joinSavedSplitGroup(groupId: string, threadRef: ScopedThreadRef) {
++  const groups = readSplitGroups();
++  const saved = groups.find((group) => group.groupId === groupId);
++  if (!saved) return;
++  const target = { kind: "server", threadRef } as const;
++  const group = addSplitMember(saved, target, splitColorsOf(groups));
++  if (group === saved) return;
++  storeSplitGroups(recordSplitGroup(groups, group));
++  // The workspace saves what is on screen, so it has to follow.
++  window.dispatchEvent(new CustomEvent<SplitJoin>(SPLIT_JOIN_EVENT, { detail: { group, target } }));
++  for (const listener of layoutListeners) listener();
++}
++
+ export const SPLIT_NEW_THREAD_EVENT = "t3code:split-new-thread";
+ const SPLIT_NEW_THREAD_DRAG_TYPE = "application/x-t3code-new-split-thread";
+ 
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index 54d1ed4b948..d078163b30f 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -128,6 +128,75 @@ test(
+     expect(await titles()).toEqual(["Alpha", "Bravo"]);
+     expect(await boxes()).toEqual(linked);
+ 
++    // A thread dragged into a box joins its group, without opening a panel or pinning the group.
++    const middle = (selector: string) =>
++      browser.evaluate((target) => {
++        const box = document.querySelector(target)!.getBoundingClientRect();
++        return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
++      }, selector);
++    const rowSelector = (threadId: string) => `[data-sidebar-row$=":${threadId}"]`;
++    const dragTo = async (threadId: string, target: string, offset = 0) => {
++      // A row that just moved is still sliding into place.
++      await browser.evaluate(async () => {
++        const moving = document
++          .getAnimations()
++          .filter((item) => item.effect?.getComputedTiming().iterations !== Infinity);
++        await Promise.allSettled(moving.map((item) => item.finished));
++        return null;
++      });
++      const start = await middle(rowSelector(threadId));
++      await browser.mouse.move(start.x, start.y);
++      await browser.mouse.down();
++      // The section labels a drag shows move the rows, so aim again on the way.
++      await browser.mouse.move(start.x, start.y + 12);
++      for (let step = 1; step <= 16; step += 1) {
++        const end = await middle(target);
++        const part = Math.min(1, step / 12);
++        await browser.mouse.move(start.x, start.y + (end.y + offset - start.y) * part);
++      }
++    };
++    const groupOf = async (threadId: string) => {
++      const all = await boxes();
++      const at = all.findIndex(([id]) => id === threadId);
++      const first = all.slice(0, at + 1).findLastIndex(([, place]) => place === "first");
++      const last = all.findIndex(([, place], index) => index >= at && place === "last");
++      return all
++        .slice(first, last + 1)
++        .map(([id]) => id)
++        .toSorted();
++    };
++    await chooseFromMenu(loner.threadId, /^Pin\b/);
++    await expect(
++      browser.locator(`[data-thread-item$=":${loner.threadId}"][data-sidebar-section="pinned"]`),
++    ).toHaveCount(1);
++    await dragTo(loner.threadId, rowSelector(delta.threadId));
++    await expect(browser.locator("[data-split-over]")).toHaveCount(2);
++    await app.screenshot("split-groups-drag-in");
++    await browser.mouse.up();
++    await expect(browser.locator("[data-split-over]")).toHaveCount(0);
++    await expect(browser.locator("[data-split-link]")).toHaveCount(5);
++    expect(await groupOf(loner.threadId)).toEqual(
++      [charlie.threadId, delta.threadId, loner.threadId].toSorted(),
++    );
++    await expect(browser.locator('[data-split-link][data-sidebar-section="pinned"]')).toHaveCount(
++      0,
++    );
++    expect(await titles()).toEqual(["Alpha", "Bravo"]);
++    // Into the group on screen, which takes it out of the other one. It lasts across a reload.
++    await dragTo(loner.threadId, rowSelector(alpha.threadId));
++    await browser.mouse.up();
++    await expect(browser.locator("[data-split-link]")).toHaveCount(5);
++    const three = [alpha.threadId, bravo.threadId, loner.threadId].toSorted();
++    expect(await groupOf(loner.threadId)).toEqual(three);
++    expect(await titles()).toEqual(["Alpha", "Bravo"]);
++    await browser.reload();
++    await expect(browser.locator("[data-split-link]")).toHaveCount(5);
++    expect(await groupOf(loner.threadId)).toEqual(three);
++    await app.screenshot("split-groups-dragged-in");
++    await chooseFromMenu(loner.threadId, "Ungroup");
++    await expect(browser.locator("[data-split-link]")).toHaveCount(4);
++    await expect(panels).toHaveCount(2);
++
+     // Pinning one thread takes its whole group along, in the same order.
+     await chooseFromMenu(bravo.threadId, /^Pin\b/);
+     await expect(browser.locator('[data-split-link][data-sidebar-section="pinned"]')).toHaveCount(
+@@ -154,17 +223,9 @@ test(
+     await app.screenshot("split-groups-folded");
+ 
+     // A thread dropped above the folded group is pinned there. The group's unpinned thread is not.
+-    const middle = (selector: string) =>
+-      browser.evaluate((target) => {
+-        const box = document.querySelector(target)!.getBoundingClientRect();
+-        return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+-      }, selector);
+-    const from = await middle(`[data-sidebar-row$=":${loner.threadId}"]`);
+-    const to = await middle("[data-split-block]");
+-    await browser.mouse.move(from.x, from.y);
+-    await browser.mouse.down();
+-    for (let step = 1; step <= 12; step += 1)
+-      await browser.mouse.move(from.x, from.y + ((to.y - 30 - from.y) * step) / 12);
++    await dragTo(loner.threadId, "[data-split-block]", -34);
++    await expect(browser.locator("[data-split-over]")).toHaveCount(0);
++    await app.screenshot("split-groups-drag-past");
+     await browser.mouse.up();
+     await expect(
+       browser.locator(`[data-thread-item$=":${loner.threadId}"][data-sidebar-section="pinned"]`),

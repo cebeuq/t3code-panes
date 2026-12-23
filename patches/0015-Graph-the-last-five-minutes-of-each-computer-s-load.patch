@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:39:55 -0800
+Subject: [PATCH 15/17] Graph the last five minutes of each computer's load
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../components/sidebar/SidebarComputers.tsx   | 103 +++++++++++-------
+ .../components/sidebar/loadHistory.test.ts    |  22 ++++
+ .../web/src/components/sidebar/loadHistory.ts |  83 ++++++++++++++
+ scripts/scenarios/token-speed.e2e.ts          |   1 +
+ 4 files changed, 170 insertions(+), 39 deletions(-)
+ create mode 100644 apps/web/src/components/sidebar/loadHistory.test.ts
+ create mode 100644 apps/web/src/components/sidebar/loadHistory.ts
+
+diff --git a/apps/web/src/components/sidebar/SidebarComputers.tsx b/apps/web/src/components/sidebar/SidebarComputers.tsx
+index a32be48bfad..ce10620d817 100644
+--- a/apps/web/src/components/sidebar/SidebarComputers.tsx
++++ b/apps/web/src/components/sidebar/SidebarComputers.tsx
+@@ -1,7 +1,12 @@
+ import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+-import type { EnvironmentId, HostPressure, HostPressureLevel } from "@t3tools/contracts";
++import type {
++  EnvironmentId,
++  HostPressure,
++  HostPressureLevel,
++  HostResourcesSnapshot,
++} from "@t3tools/contracts";
+ import { useGT } from "gt-react";
+-import { memo, useEffect, useState } from "react";
++import { memo, useEffect, useId, useState } from "react";
+ 
+ import { formatBytes } from "../../lib/formatBytes";
+ import { cn } from "../../lib/utils";
+@@ -11,10 +16,13 @@ import { serverEnvironment } from "../../state/server";
+ import { ThreadDetailsMachineLoad } from "../chat/ThreadDetailsMachineLoad";
+ import { percentOf, summarizeHostStorage } from "../chat/ThreadDetailsMachineLoad.logic";
+ import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
++import { appendLoad, loadPath, loadSample, readLoadHistory, saveLoadHistory } from "./loadHistory";
+ import { HostPressureAgentList } from "./SidebarHostPressureWarning";
+ 
+ // The server measures at most this often.
+ const REFRESH_INTERVAL_MS = 5_000;
++// Slower out of sight, but never off, so the graphs have no holes.
++const HIDDEN_REFRESH_INTERVAL_MS = 15_000;
+ 
+ /** CPU and memory of every computer that runs T3 Code, whichever thread is open. */
+ export const SidebarComputers = memo(function SidebarComputers() {
+@@ -36,7 +44,7 @@ export const SidebarComputers = memo(function SidebarComputers() {
+               pressure={pressures.get(environmentId)}
+             />
+           ) : (
+-            <span className="flex h-7 items-center gap-2 px-2 text-xs text-sidebar-muted-foreground/70">
++            <span className="flex h-9 items-center gap-2 px-2 text-xs text-sidebar-muted-foreground/70">
+               <span className="min-w-0 flex-1 truncate">{label}</span>
+               {connection.phase === "connecting" || connection.phase === "reconnecting"
+                 ? gt`Connecting…`
+@@ -54,15 +62,16 @@ function useLiveResources(environmentId: EnvironmentId) {
+   const atom = serverEnvironment.liveHostResources({ environmentId, input: {} });
+   const result = useAtomValue(atom);
+   const refresh = useAtomRefresh(atom);
+-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the server while the page is visible
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the server at a pace set by page visibility
+   useEffect(() => {
+     let timer: ReturnType<typeof setInterval> | undefined;
+     const sync = () => {
+       clearInterval(timer);
+-      timer = undefined;
+-      if (document.visibilityState === "hidden") return;
+       refresh();
+-      timer = setInterval(refresh, REFRESH_INTERVAL_MS);
++      timer = setInterval(
++        refresh,
++        document.visibilityState === "hidden" ? HIDDEN_REFRESH_INTERVAL_MS : REFRESH_INTERVAL_MS,
++      );
+     };
+     sync();
+     document.addEventListener("visibilitychange", sync);
+@@ -76,6 +85,18 @@ function useLiveResources(environmentId: EnvironmentId) {
+   return sample === first ? null : sample;
+ }
+ 
++function useLoadHistory(environmentId: EnvironmentId, resources: HostResourcesSnapshot | null) {
++  const [history, setHistory] = useState(() => readLoadHistory(environmentId));
++  const [recorded, setRecorded] = useState<HostResourcesSnapshot | null>(null);
++  if (resources !== null && resources !== recorded) {
++    setRecorded(resources);
++    setHistory(appendLoad(history, loadSample(resources)));
++  }
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes the graph to session storage
++  useEffect(() => saveLoadHistory(environmentId, history), [environmentId, history]);
++  return history;
++}
++
+ function Computer(props: {
+   readonly environmentId: EnvironmentId;
+   readonly label: string;
+@@ -83,14 +104,8 @@ function Computer(props: {
+ }) {
+   const gt = useGT();
+   const resources = useLiveResources(props.environmentId);
+-  const cpu =
+-    resources === null || resources.cpuUtilization === null
+-      ? null
+-      : percentOf(resources.cpuUtilization);
+-  const memory =
+-    resources === null || resources.totalMemoryBytes === 0
+-      ? null
+-      : percentOf(1 - resources.availableMemoryBytes / resources.totalMemoryBytes);
++  const history = useLoadHistory(props.environmentId, resources);
++  const now = resources === null ? null : loadSample(resources);
+   const disks = resources === null ? [] : (summarizeHostStorage(resources)?.disks ?? []);
+   return (
+     <Popover>
+@@ -98,7 +113,7 @@ function Computer(props: {
+         render={
+           <button
+             type="button"
+-            className="flex h-7 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-left text-xs outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-sidebar-row-hover"
++            className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-left text-xs outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-sidebar-row-hover"
+           />
+         }
+       >
+@@ -107,12 +122,14 @@ function Computer(props: {
+         </span>
+         <Meter
+           label={gt({ context: "processor use of a computer" })`CPU`}
+-          percent={cpu}
++          share={now?.cpu ?? null}
++          path={loadPath(history, "cpu")}
+           level={props.pressure?.cpu}
+         />
+         <Meter
+           label={gt({ context: "memory use of a computer" })`RAM`}
+-          percent={memory}
++          share={now?.memory ?? null}
++          path={loadPath(history, "memory")}
+           level={props.pressure?.memory}
+         />
+       </PopoverTrigger>
+@@ -147,39 +164,47 @@ function Computer(props: {
+ 
+ function Meter(props: {
+   readonly label: string;
+-  readonly percent: number | null;
++  /** From 0 to 1. */
++  readonly share: number | null;
++  readonly path: string;
+   readonly level: HostPressureLevel | undefined;
+ }) {
++  const fillId = useId();
+   const severe = props.level === "severe";
+   const elevated = props.level === "elevated";
+   return (
+-    <span className="flex shrink-0 items-center gap-1.5 text-2xs text-sidebar-muted-foreground">
+-      {props.label}
+-      <span
+-        aria-hidden
+-        className="h-[3px] w-6 overflow-hidden rounded-full bg-sidebar-foreground/15 @max-[17rem]:hidden"
+-      >
++    <span className="flex shrink-0 items-center gap-1.5">
++      <span className="flex w-7 flex-col items-end text-2xs leading-tight">
++        <span className="text-sidebar-muted-foreground">{props.label}</span>
+         <span
+           className={cn(
+-            "block h-full rounded-full",
+-            severe ? "bg-error" : elevated ? "bg-warning" : "bg-sidebar-foreground/55",
++            "font-medium tabular-nums",
++            severe
++              ? "text-error-foreground"
++              : elevated
++                ? "text-warning-foreground"
++                : "text-sidebar-foreground/85",
+           )}
+-          style={{ width: `${props.percent ?? 0}%` }}
+-        />
++        >
++          {props.share === null ? "–" : `${percentOf(props.share)}%`}
++        </span>
+       </span>
+-      <span
+-        data-level={props.level}
++      <svg
++        aria-hidden
++        data-load-graph
++        viewBox="0 0 100 100"
++        preserveAspectRatio="none"
+         className={cn(
+-          "w-7 text-end font-medium tabular-nums",
+-          severe
+-            ? "text-error-foreground"
+-            : elevated
+-              ? "text-warning-foreground"
+-              : "text-sidebar-foreground/85",
++          "h-6.5 w-12 rounded-sm border border-sidebar-foreground/25 bg-sidebar-foreground/5 @max-[17rem]:w-7",
++          severe ? "text-error" : elevated ? "text-warning" : "text-info",
+         )}
+       >
+-        {props.percent === null ? "–" : `${props.percent}%`}
+-      </span>
++        <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="100" gradientUnits="userSpaceOnUse">
++          <stop offset="0" stopColor="currentColor" />
++          <stop offset="1" stopColor="currentColor" stopOpacity="0.45" />
++        </linearGradient>
++        <path d={props.path} fill={`url(#${fillId})`} />
++      </svg>
+     </span>
+   );
+ }
+diff --git a/apps/web/src/components/sidebar/loadHistory.test.ts b/apps/web/src/components/sidebar/loadHistory.test.ts
+new file mode 100644
+index 00000000000..0018c278f31
+--- /dev/null
++++ b/apps/web/src/components/sidebar/loadHistory.test.ts
+@@ -0,0 +1,22 @@
++import { expect, it } from "vite-plus/test";
++
++import { appendLoad, LOAD_HISTORY_WINDOW_MS, loadPath } from "./loadHistory";
++
++const sample = (at: number, cpu: number | null) => ({ at, cpu, memory: 0.5 });
++
++it("keeps five minutes, once per reading, and starts over when the clock goes back", () => {
++  const history = appendLoad([sample(0, 0.1), sample(5_000, 0.2)], sample(10_000, 0.3));
++  expect(history.map(({ at }) => at)).toEqual([0, 5_000, 10_000]);
++  expect(appendLoad(history, sample(10_000, 0.3))).toHaveLength(3);
++  expect(appendLoad(history, sample(LOAD_HISTORY_WINDOW_MS + 5_000, 0))).toHaveLength(2);
++  expect(appendLoad(history, sample(-1, 0))).toHaveLength(1);
++});
++
++it("draws the newest reading at the right edge and leaves a gap where nothing was read", () => {
++  expect(loadPath([], "cpu")).toBe("");
++  expect(loadPath([sample(0, null)], "cpu")).toBe("");
++  expect(loadPath([sample(0, 0.25), sample(60_000, 1)], "cpu")).toBe(
++    "M78.3 100L78.3 75L80 75L100 0L100 100Z",
++  );
++  expect(loadPath([sample(0, 0.25), sample(150_000, 1)], "cpu").match(/M/g)).toHaveLength(2);
++});
+diff --git a/apps/web/src/components/sidebar/loadHistory.ts b/apps/web/src/components/sidebar/loadHistory.ts
+new file mode 100644
+index 00000000000..1c7654bf4fc
+--- /dev/null
++++ b/apps/web/src/components/sidebar/loadHistory.ts
+@@ -0,0 +1,83 @@
++import type { HostResourcesSnapshot } from "@t3tools/contracts";
++import * as Option from "effect/Option";
++import * as Schema from "effect/Schema";
++
++export const LOAD_HISTORY_WINDOW_MS = 5 * 60_000;
++// A hidden window's timers can slow to one a minute.
++const GAP_MS = 90_000;
++const FIRST_SAMPLE_MS = 5_000;
++
++const LoadSample = Schema.Struct({
++  /** The computer's own clock. */
++  at: Schema.Number,
++  cpu: Schema.NullOr(Schema.Number),
++  memory: Schema.NullOr(Schema.Number),
++});
++export type LoadSample = typeof LoadSample.Type;
++const LoadHistory = Schema.fromJsonString(Schema.Array(LoadSample));
++const decodeHistory = Schema.decodeUnknownOption(LoadHistory);
++const encodeHistory = Schema.encodeSync(LoadHistory);
++
++/** Shares from 0 to 1. */
++export function loadSample(snapshot: HostResourcesSnapshot): LoadSample {
++  return {
++    at: snapshot.sampledAt,
++    cpu: snapshot.cpuUtilization,
++    memory:
++      snapshot.totalMemoryBytes > 0
++        ? 1 - snapshot.availableMemoryBytes / snapshot.totalMemoryBytes
++        : null,
++  };
++}
++
++export function appendLoad(
++  history: ReadonlyArray<LoadSample>,
++  next: LoadSample,
++): ReadonlyArray<LoadSample> {
++  return [
++    ...history.filter(({ at }) => at < next.at && at > next.at - LOAD_HISTORY_WINDOW_MS),
++    next,
++  ];
++}
++
++/** A filled line in a 100 by 100 box, newest at the right edge, broken where nothing was read. */
++export function loadPath(history: ReadonlyArray<LoadSample>, key: "cpu" | "memory"): string {
++  const newest = history.at(-1)?.at ?? 0;
++  const x = (at: number) => round(100 - ((newest - at) / LOAD_HISTORY_WINDOW_MS) * 100);
++  const runs: Array<Array<{ at: number; share: number }>> = [];
++  for (const sample of history) {
++    const share = sample[key];
++    if (share === null) continue;
++    const run = runs.at(-1);
++    const point = { at: sample.at, share: Math.max(0, Math.min(1, share)) };
++    if (run && point.at - run.at(-1)!.at <= GAP_MS) run.push(point);
++    else runs.push([{ ...point, at: point.at - FIRST_SAMPLE_MS }, point]);
++  }
++  return runs
++    .map((run) => {
++      const line = run.map(({ at, share }) => `L${x(at)} ${round(100 - share * 100)}`).join("");
++      return `M${x(run[0]!.at)} 100${line}L${x(run.at(-1)!.at)} 100Z`;
++    })
++    .join("");
++}
++
++const round = (value: number) => Math.round(value * 10) / 10;
++
++const storageKey = (computer: string) => `t3code:load-history:${computer}`;
++
++/** Kept for this window only, so a reload continues the graph. */
++export function readLoadHistory(computer: string): ReadonlyArray<LoadSample> {
++  try {
++    return Option.getOrElse(decodeHistory(sessionStorage.getItem(storageKey(computer))), () => []);
++  } catch {
++    return [];
++  }
++}
++
++export function saveLoadHistory(computer: string, history: ReadonlyArray<LoadSample>): void {
++  try {
++    sessionStorage.setItem(storageKey(computer), encodeHistory(history));
++  } catch {
++    // Without storage the graph starts over after a reload.
++  }
++}
+diff --git a/scripts/scenarios/token-speed.e2e.ts b/scripts/scenarios/token-speed.e2e.ts
+index ce82d7ac701..2a13e37c1a7 100644
+--- a/scripts/scenarios/token-speed.e2e.ts
++++ b/scripts/scenarios/token-speed.e2e.ts
+@@ -131,6 +131,7 @@ test(
+     const computer = browser.locator("[data-computer] button");
+     await expect(computer).toHaveCount(1);
+     await expect(computer).toContainText(/CPU\s*\d+%\s*RAM\s*\d+%$/);
++    await expect(browser.locator("[data-load-graph] path").first()).toHaveAttribute("d", /^M.+Z$/);
+     await computer.click();
+     const details = browser.locator('[data-slot="popover-popup"]');
+     await expect(details).toContainText(/Memory\s*[\d.]+ .B \/ [\d.]+ .B/);

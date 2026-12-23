@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:57:27 -0800
+Subject: [PATCH 07/17] Keep focus on a new draft's project picker
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/ChatView.tsx             | 13 ++++++-------
+ apps/web/src/components/chat/useComposerFocus.ts |  9 ++++++++-
+ 2 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 2ae2da7365f..7379618df05 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -2309,8 +2309,11 @@ export default function ChatView(props: ChatViewProps) {
+     sendInFlightRef,
+   });
+ 
+-  const { focusComposer: focusComposerStable, scheduleComposerFocus: scheduleComposerFocusStable } =
+-    useComposerFocus(composerRef);
++  const {
++    focusComposer: focusComposerStable,
++    scheduleComposerFocus: scheduleComposerFocusStable,
++    focusEnteredDraft,
++  } = useComposerFocus(composerRef);
+   const canInterruptRunningThread =
+     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
+   const onInterrupt = async () => {
+@@ -2696,11 +2699,7 @@ export default function ChatView(props: ChatViewProps) {
+     workspaceLayoutElement,
+     !embedded && ownsWorkspaceActions && (splitPane ? "split" : true),
+     terminalUiState.terminalOpen,
+-    isCoarsePointer
+-      ? ignoreComposerFocus
+-      : draftId
+-        ? scheduleComposerFocusStable
+-        : focusComposerStable,
++    isCoarsePointer ? ignoreComposerFocus : draftId ? focusEnteredDraft : focusComposerStable,
+   );
+ 
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window focus listener that refocuses the composer after the window regains focus on a fine pointer
+diff --git a/apps/web/src/components/chat/useComposerFocus.ts b/apps/web/src/components/chat/useComposerFocus.ts
+index f870cecc14e..0ea4e08dc06 100644
+--- a/apps/web/src/components/chat/useComposerFocus.ts
++++ b/apps/web/src/components/chat/useComposerFocus.ts
+@@ -16,5 +16,12 @@ export function useComposerFocus(composerRef: ComposerHandleRef) {
+       if (!isModelPickerOpen(view.document)) focusComposer();
+     });
+   });
+-  return { focusComposer, scheduleComposerFocus };
++  // A new draft's composer takes focus a frame late, by when its project picker may own it.
++  const focusEnteredDraft = useStableCallback(() => {
++    view.requestAnimationFrame(() => {
++      if (view.document.activeElement?.matches("[data-draft-project-trigger]")) return;
++      if (!isModelPickerOpen(view.document)) focusComposer();
++    });
++  });
++  return { focusComposer, scheduleComposerFocus, focusEnteredDraft };
+ }

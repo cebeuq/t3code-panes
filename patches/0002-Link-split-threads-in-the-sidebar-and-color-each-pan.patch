@@ -1,0 +1,1274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:46:18 -0800
+Subject: [PATCH 02/17] Link split threads in the sidebar and color each panel
+
+Every side by side is a saved group: its threads list together in one box,
+clicking any of them brings the whole split back, and other threads open alone.
+Each panel gets one of 100 colors for its message box, send button and row.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.tsx           |  32 ++-
+ .../chat/ComposerPrimaryActions.tsx           |   1 +
+ .../src/components/chat/SplitWorkspace.tsx    |  45 ++++-
+ .../components/settings/LabsSettingsPanel.tsx |   4 +-
+ .../components/sidebar/SidebarThreadRow.tsx   |  28 +++
+ .../src/components/sidebar/splitLinks.test.ts |  39 ++++
+ apps/web/src/components/sidebar/splitLinks.ts |  77 ++++++++
+ .../src/components/threadActionMenu.logic.ts  |  13 +-
+ apps/web/src/index.css                        |  29 +++
+ apps/web/src/splitColors.test.ts              |  32 +++
+ apps/web/src/splitColors.ts                   |  46 +++++
+ apps/web/src/splitWorkspace.test.ts           |  67 ++++++-
+ apps/web/src/splitWorkspace.ts                | 184 +++++++++++++++++-
+ scripts/scenarios/split-groups.e2e.ts         | 136 +++++++++++++
+ scripts/scenarios/split-workspace.e2e.ts      |   9 +-
+ 15 files changed, 716 insertions(+), 26 deletions(-)
+ create mode 100644 apps/web/src/components/sidebar/splitLinks.test.ts
+ create mode 100644 apps/web/src/components/sidebar/splitLinks.ts
+ create mode 100644 apps/web/src/splitColors.test.ts
+ create mode 100644 apps/web/src/splitColors.ts
+ create mode 100644 scripts/scenarios/split-groups.e2e.ts
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 0bee391e146..57244ab3db4 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -150,13 +150,17 @@ import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib
+ import { useClientSettings } from "../hooks/useSettings";
+ import { useMediaQuery } from "../hooks/useMediaQuery";
+ import {
++  detachSplitThread,
+   SPLIT_JUMP_EVENT,
+   SPLIT_OPEN_EVENT,
+   SPLIT_WORKSPACE_QUERY,
+   startSplitDraftDrag,
++  type SplitLink,
+   useSplitWorkspacePreference,
++  useSplitLinksSnapshot,
+   useSplitPaneKeys,
+ } from "../splitWorkspace";
++import { clusterSplitLinks, readSplitLinks, splitRowLinks } from "./sidebar/splitLinks";
+ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+ import { useLocalStorage } from "../hooks/useLocalStorage";
+ import {
+@@ -539,6 +543,7 @@ function useSidebarThreads(input: {
+   readonly optimisticDrop: SidebarOptimisticDrop | null;
+   readonly threads: readonly EnvironmentThreadShell[];
+   readonly delegatedUnderParent: ReadonlySet<string>;
++  readonly splitLinks: readonly SplitLink[];
+   readonly routeRowThreadKey: string | null;
+   readonly departingThreadKey: string | null;
+   // Set in boring mode: the project groups to fold active threads into, in order.
+@@ -612,8 +617,16 @@ function useSidebarThreads(input: {
+     clockKey: `${snoozeWakeClock}:${inboxReturnsVersion}`,
+   });
+ 
+-  const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
+-    partition;
++  const { workingThreads, snoozedThreads, settledThreads } = partition;
++  // Linked split threads list together. T3's own groups and project folders keep their order.
++  const keepTogether = (list: readonly EnvironmentThreadShell[]) =>
++    folderGroups === null
++      ? clusterSplitLinks(list, input.splitLinks, (thread) =>
++          thread.group ? null : threadShellKey(thread),
++        )
++      : list;
++  const pinnedThreads = keepTogether(partition.pinnedThreads);
++  const activeThreads = keepTogether(partition.activeThreads);
+   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
+   const olderSettledShelf = useOlderSettledShelf({
+     scopes: resolveOlderSettledScopes({
+@@ -695,6 +708,8 @@ function useSidebarThreads(input: {
+   }
+   return {
+     ...partition,
++    pinnedThreads,
++    activeThreads,
+     workingShelfEnabled,
+     threads,
+     searchableThreads:
+@@ -1129,6 +1144,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const { shownTarget: routeTarget, modalOpen } = useShownThreadRouteTarget();
+   const [splitEnabled] = useSplitWorkspacePreference();
+   const splitPaneKeys = useSplitPaneKeys();
++  const splitLinksSnapshot = useSplitLinksSnapshot();
++  const splitLinks = readSplitLinks(splitEnabled ? splitLinksSnapshot : "[]");
+   const splitWide = useMediaQuery(SPLIT_WORKSPACE_QUERY);
+   const canSplit = splitEnabled && splitWide && routeTarget !== null && !modalOpen;
+   // Read matches, not location, so this agrees with the params routeTarget reads.
+@@ -1510,6 +1527,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     optimisticDrop,
+     threads: listedThreads,
+     delegatedUnderParent,
++    splitLinks,
+     routeRowThreadKey,
+     departingThreadKey,
+     folderGroups: boringSidebarEnabled
+@@ -1522,6 +1540,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+   });
+ 
++  const splitRowLinkByKey = splitRowLinks([pinnedKeys, activeKeys], splitLinks);
+   const setThreadGroups = useSetThreadGroups();
+   const { outlines, groupOutlines, groupOutlinesByGroup, toggleGroup, orderedThreadKeys } =
+     useSidebarOutlines({
+@@ -3431,6 +3450,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                   (threadPopoutWindowsEnabled || splitEnabled || wasPoppedOut),
+                 isPoppedOut: wasPoppedOut,
+                 canOpenToSide: canSplit && !wasPoppedOut,
++                canSplitDetach: splitLinks.some((link) =>
++                  link.members.some((member) => member.key === threadKey),
++                ),
+                 ...(threadKey === routeThreadKey
+                   ? { shortcutLabel: (command) => shortcutLabelForCommand(keybindings, command) }
+                   : {}),
+@@ -3484,6 +3506,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+               }),
+             );
+             return;
++          case "split-detach":
++            detachSplitThread(threadKey);
++            return;
+           case "popout":
+             if (wasPoppedOut) closeThreadPopout(threadRef);
+             else popOutThread(threadRef, messages);
+@@ -4169,6 +4194,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           groupTint={
+                             groupTintEnabled ? groupIconColor(outline?.group.icon) : undefined
+                           }
++                          splitColor={splitRowLinkByKey.get(threadKey)?.color}
++                          splitPosition={splitRowLinkByKey.get(threadKey)?.position}
++                          splitShown={splitRowLinkByKey.get(threadKey)?.shown}
+                           layout={rowLayout}
+                           section={section}
+                           navigationParent={
+diff --git a/apps/web/src/components/chat/ComposerPrimaryActions.tsx b/apps/web/src/components/chat/ComposerPrimaryActions.tsx
+index 04dca316dcc..ae75ac03fa3 100644
+--- a/apps/web/src/components/chat/ComposerPrimaryActions.tsx
++++ b/apps/web/src/components/chat/ComposerPrimaryActions.tsx
+@@ -480,6 +480,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
+   const sendButton = (
+     <button
+       type={showResume ? "button" : "submit"}
++      data-send-button={stageBackdropVariant ? "backdrop" : "plain"}
+       className={cn(
+         "relative isolate flex h-9 w-9 items-center justify-center overflow-hidden rounded-full shadow-xs transition-all duration-150 enabled:cursor-pointer enabled:inset-shadow-control-highlight hover:scale-105 active:inset-shadow-control-pressed active:shadow-none disabled:pointer-events-none disabled:shadow-none disabled:hover:scale-100 sm:h-8 sm:w-8 [&_svg]:pointer-events-none",
+         stageBackdropVariant
+diff --git a/apps/web/src/components/chat/SplitWorkspace.tsx b/apps/web/src/components/chat/SplitWorkspace.tsx
+index e60332dedb1..41efd1263ae 100644
+--- a/apps/web/src/components/chat/SplitWorkspace.tsx
++++ b/apps/web/src/components/chat/SplitWorkspace.tsx
+@@ -25,14 +25,17 @@ import {
+   MAX_SPLIT_PANES,
+   moveSplitPane,
+   navigateSplitLayout,
++  navigateSplitWorkspace,
+   openSplitPane,
+   promoteSplitPane,
+   readSplitDraftDrag,
++  readSplitGroups,
+   readSplitLayout,
+   readSplitNewThreadPlacement,
+   rememberSplitNewThreadPlacement,
+   useSplitWorkspaceInactiveDim,
+   saveSplitLayout,
++  SPLIT_DETACH_EVENT,
+   SPLIT_DROP_ATTRIBUTE,
+   SPLIT_DROP_EVENT,
+   SPLIT_JUMP_EVENT,
+@@ -40,6 +43,7 @@ import {
+   SPLIT_OPEN_EVENT,
+   SPLIT_PREVIEW_EVENT,
+   SPLIT_WORKSPACE_QUERY,
++  splitColorsOf,
+   splitTargetKey,
+   type SplitThreadDrop,
+   type SplitNewThreadRequest,
+@@ -60,6 +64,7 @@ import {
+   type SplitPlacement,
+   type SplitPreset,
+ } from "../../splitWorkspaceGeometry";
++import { splitColorCss } from "../../splitColors";
+ import { buildThreadRouteParams, type ThreadRouteTarget } from "../../threadRoutes";
+ import { ThreadRouteView } from "../ThreadRouteView";
+ import { Button } from "../ui/button";
+@@ -137,14 +142,14 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+   const globalComposerRef = useComposerHandleContext();
+   const wide = useMediaQuery(SPLIT_WORKSPACE_QUERY);
+   const [layout, setLayout] = useState(() =>
+-    navigateSplitLayout(readSplitLayout(), target, resolveTarget),
++    navigateSplitWorkspace(readSplitLayout(), target, resolveTarget, readSplitGroups()),
+   );
+   const routeKey = splitTargetKey(target);
+   const [lastRouteKey, setLastRouteKey] = useState(routeKey);
+-  // Browser navigation reuses the active slot, or selects the existing slot for that URL.
++  // Navigation opens the thread's own group, or the thread by itself when it has none.
+   if (lastRouteKey !== routeKey) {
+     setLastRouteKey(routeKey);
+-    setLayout(navigateSplitLayout(layout, target, resolveTarget));
++    setLayout(navigateSplitWorkspace(layout, target, resolveTarget, readSplitGroups()));
+   }
+   const latest = useRef(layout);
+   const grid = useRef<HTMLDivElement>(null);
+@@ -267,7 +272,13 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     (incoming: ThreadRouteTarget, placement?: { paneId: string; edge: SplitEdge }) => {
+       if (!wide || background) return false;
+       const current = latest.current;
+-      const next = openSplitPane(current, incoming, resolveTarget, placement);
++      const next = openSplitPane(
++        current,
++        incoming,
++        resolveTarget,
++        placement,
++        splitColorsOf(readSplitGroups()),
++      );
+       if (next === current) {
+         toastManager.add({ type: "info", title: gt`All workspace panels are in use` });
+         return false;
+@@ -341,6 +352,14 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     updateLayout(next);
+     if (next.active === id && !background) navigateToTarget({ kind: "server", threadRef: ref });
+   });
++  const detach = useStableCallback((event: Event) => {
++    const key = (event as CustomEvent<string>).detail;
++    const { panes } = latest.current;
++    const pane = panes.find((candidate) => splitTargetKey(resolveTarget(candidate.target)) === key);
++    if (!pane || panes.length < 2 || background) return;
++    event.preventDefault();
++    close(pane.id);
++  });
+   const maximize = useStableCallback((id: string) => {
+     activate(id);
+     setMaximized((current) => (current === id ? null : id));
+@@ -476,6 +495,7 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     };
+     window.addEventListener(SPLIT_OPEN_EVENT, open);
+     window.addEventListener(SPLIT_JUMP_EVENT, jump);
++    window.addEventListener(SPLIT_DETACH_EVENT, detach);
+     window.addEventListener("keydown", focusNeighbor, true);
+     window.addEventListener(SPLIT_NEW_THREAD_EVENT, requestNewThread);
+     window.addEventListener("dragend", nativeEnd);
+@@ -486,13 +506,14 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+       pendingNewThread.current = null;
+       window.removeEventListener(SPLIT_OPEN_EVENT, open);
+       window.removeEventListener(SPLIT_JUMP_EVENT, jump);
++      window.removeEventListener(SPLIT_DETACH_EVENT, detach);
+       window.removeEventListener("keydown", focusNeighbor, true);
+       window.removeEventListener(SPLIT_NEW_THREAD_EVENT, requestNewThread);
+       window.removeEventListener("dragend", nativeEnd);
+       element?.removeEventListener(SPLIT_PREVIEW_EVENT, sidebarPoint);
+       element?.removeEventListener(SPLIT_DROP_EVENT, externalDrop);
+     };
+-  }, [add, externalDrop, focusNeighbor, jump, nativeEnd, requestNewThread, sidebarPoint]);
++  }, [add, detach, externalDrop, focusNeighbor, jump, nativeEnd, requestNewThread, sidebarPoint]);
+ 
+   return (
+     <SidebarInset className="h-svh min-h-0 overflow-hidden md:h-dvh" inert={background}>
+@@ -633,7 +654,7 @@ function SplitNewThreadDialog(props: {
+           </DialogTitle>
+           <DialogDescription>
+             {props.canAddPanel ? (
+-              <T>Open another panel to keep all current conversations visible.</T>
++              <T>Add it beside what is open, or open it by itself.</T>
+             ) : (
+               gt`All workspace panels are in use`
+             )}
+@@ -653,7 +674,7 @@ function SplitNewThreadDialog(props: {
+             <T>Cancel</T>
+           </DialogClose>
+           <Button variant="outline" onClick={() => choose("active-panel")}>
+-            <T>Use active panel</T>
++            <T>Open on its own</T>
+           </Button>
+           <DialogAction disabled={!props.canAddPanel} onClick={() => choose("new-panel")}>
+             <T>Open new panel</T>
+@@ -699,6 +720,7 @@ const WorkspacePane = memo(function WorkspacePane(props: {
+   const [findStore] = useState(createSplitFindStore);
+   const eligibleDropTarget = wide && !background && !hidden;
+   const unavailable = useStableCallback(() => onClose(pane.id, "unavailable"));
++  const color = props.count > 1 && pane.color !== undefined ? splitColorCss(pane.color) : null;
+   const promoted = useStableCallback((ref: ScopedThreadRef) => onPromote(pane.id, ref));
+ 
+   return (
+@@ -710,7 +732,12 @@ const WorkspacePane = memo(function WorkspacePane(props: {
+       {...(eligibleDropTarget ? { [SPLIT_DROP_ATTRIBUTE]: "" } : {})}
+       hidden={hidden}
+       inert={background || hidden}
+-      style={boundsStyle(props.bounds)}
++      {...(color ? { "data-split-tint": "" } : {})}
++      style={
++        color
++          ? ({ ...boundsStyle(props.bounds), "--split-color": color } as CSSProperties)
++          : boundsStyle(props.bounds)
++      }
+       className={cn("absolute min-h-0 min-w-0 overflow-hidden", !hidden && "flex flex-col")}
+       onPointerDownCapture={(event) => {
+         if (!(event.target instanceof Element && event.target.closest("[data-split-controls]")))
+@@ -759,7 +786,7 @@ const WorkspacePane = memo(function WorkspacePane(props: {
+           className={cn(
+             "relative z-10 flex h-7 shrink-0 items-center justify-end border-b px-1",
+             "border-t-2 border-b-border",
+-            active ? "border-t-primary" : "border-t-transparent",
++            active ? "border-t-(--split-line)" : "border-t-(--split-line)/40",
+           )}
+         >
+           <div className="mr-auto flex items-center gap-1">
+diff --git a/apps/web/src/components/settings/LabsSettingsPanel.tsx b/apps/web/src/components/settings/LabsSettingsPanel.tsx
+index fc48885b1ee..80728825eb6 100644
+--- a/apps/web/src/components/settings/LabsSettingsPanel.tsx
++++ b/apps/web/src/components/settings/LabsSettingsPanel.tsx
+@@ -278,7 +278,7 @@ function SplitWorkspaceRow() {
+     <SettingsRow
+       {...searchableSetting("split-workspace")}
+       devicePreference
+-      description={gt`Use up to four main threads in one workspace on wide screens.`}
++      description={gt`Show up to four threads side by side. Each set stays linked in the sidebar.`}
+       control={
+         <Switch checked={enabled} onCheckedChange={setEnabled} aria-label={gt`Split Workspace`} />
+       }
+@@ -306,7 +306,7 @@ function SplitWorkspaceRow() {
+           <span className="text-muted-foreground">
+             {newThreadPlacement === "new-panel"
+               ? gt`New threads open in a new panel`
+-              : gt`New threads open in the active panel`}
++              : gt`New threads open on their own`}
+           </span>
+           <Button variant="outline" size="sm" onClick={() => setNewThreadPlacement("ask")}>
+             <T>Ask again when creating a thread</T>
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index ed3a4eb7304..ce008933775 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -171,6 +171,7 @@ import {
+ import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
+ import { observeVisibleAnimation } from "~/lib/visibleAnimation";
+ import { useThreadHasUnsentDraft } from "../../composerDraftStore";
++import type { SplitRowPosition } from "./splitLinks";
+ import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
+ 
+ // The fields thread rows show. Provider status pushes refresh `checkedAt`,
+@@ -893,6 +894,11 @@ type SidebarThreadRowProps = {
+   activeGroup?: boolean | undefined;
+   /** Outline rows: the group's color, drawn behind the row. */
+   groupTint?: ProjectIconColor | undefined;
++  /** Cards linked in a split group: the panel's color, and the row's place in the group's box. */
++  splitColor?: string | undefined;
++  splitPosition?: SplitRowPosition | undefined;
++  /** The split group is on screen. */
++  splitShown?: boolean | undefined;
+   layout: SidebarRowLayout;
+   navigationParent?: string | undefined;
+   /** Read by the list motion, which fades a row that moves into or out of Working. */
+@@ -1873,6 +1879,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+   })}rem`;
+   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
+ 
++  // A row being dragged leaves the box until it lands.
++  const splitPosition = sortable?.isDragging ? undefined : props.splitPosition;
++
+   if (variant !== "card") {
+     const outline = variant === "outline";
+     const multiline = variant === "folder-multiline" || outline;
+@@ -2179,9 +2188,28 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+         "list-none py-0.5 [content-visibility:auto]",
+         sortable?.isDragging && "relative z-20",
+         props.dragInGroup && "ps-5",
++        splitPosition &&
++          cn(
++            // Paint stops at the row, so linked rows overlap the list gap to share one box.
++            "relative border-x px-0.5",
++            props.splitShown
++              ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
++              : "border-sidebar-foreground/15 bg-sidebar-foreground/3",
++            (splitPosition === "first" || splitPosition === "only") && "rounded-t-lg border-t",
++            (splitPosition === "last" || splitPosition === "only") && "mb-1 rounded-b-lg border-b",
++            (splitPosition === "middle" || splitPosition === "last") && "-mt-px",
++          ),
+       )}
++      data-split-link={splitPosition}
+       style={{ ...sortableRootProps.style, containIntrinsicSize: `auto ${cardHeight}` }}
+     >
++      {splitPosition ? (
++        <span
++          aria-hidden
++          className="pointer-events-none absolute inset-y-1.5 start-0.5 z-20 w-1 rounded-full bg-(--split-color)"
++          style={{ "--split-color": props.splitColor } as CSSProperties}
++        />
++      ) : null}
+       <ThreadHoverCardTrigger
+         card={detailsTooltip}
+         disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging || props.preview}
+diff --git a/apps/web/src/components/sidebar/splitLinks.test.ts b/apps/web/src/components/sidebar/splitLinks.test.ts
+new file mode 100644
+index 00000000000..044ff62b9d2
+--- /dev/null
++++ b/apps/web/src/components/sidebar/splitLinks.test.ts
+@@ -0,0 +1,39 @@
++import { describe, expect, it } from "vite-plus/test";
++
++import type { SplitLink } from "../../splitWorkspace";
++import { clusterSplitLinks, splitRowLinks } from "./splitLinks";
++
++const link = (groupId: string, keys: readonly string[], shown = false): SplitLink => ({
++  groupId,
++  shown,
++  members: keys.map((key, color) => ({ key, color })),
++});
++
++describe("split links", () => {
++  it("lists linked threads together in panel order at the place of the first", () => {
++    const links = [link("one", ["d", "b"]), link("two", ["e", "a", "missing"])];
++    expect(clusterSplitLinks(["x", "b", "c", "a", "d", "e"], links, (key) => key)).toEqual([
++      "x",
++      "d",
++      "b",
++      "c",
++      "e",
++      "a",
++    ]);
++  });
++
++  it("draws one box per run of neighbours and keeps adjacent groups apart", () => {
++    const rows = splitRowLinks(
++      [["p"], ["a", "b", "c", "d", "e", "x"]],
++      [link("one", ["a", "b", "c"], true), link("two", ["d", "e", "p"])],
++    );
++    expect([...rows].map(([key, { position, shown }]) => [key, position, shown])).toEqual([
++      ["p", "only", false],
++      ["a", "first", true],
++      ["b", "middle", true],
++      ["c", "last", true],
++      ["d", "first", false],
++      ["e", "last", false],
++    ]);
++  });
++});
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+new file mode 100644
+index 00000000000..5032f76c01a
+--- /dev/null
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -0,0 +1,77 @@
++import { splitColorCss } from "../../splitColors";
++import { useComposerDraftStore } from "../../composerDraftStore";
++import { DraftId } from "../../lib/draftId";
++import { type SplitLink, splitTargetKey } from "../../splitWorkspace";
++
++export type SplitRowPosition = "only" | "first" | "middle" | "last";
++
++export interface SplitRowLink {
++  readonly color: string;
++  readonly position: SplitRowPosition;
++  readonly shown: boolean;
++}
++
++/** A draft sent from a group that is off screen lists as the thread it became. */
++function listedKey(key: string): string {
++  if (!key.startsWith("draft:")) return key;
++  const draftId = DraftId.make(key.slice("draft:".length));
++  const threadRef = useComposerDraftStore.getState().getPromotedDraftRedirect(draftId);
++  return threadRef ? splitTargetKey({ kind: "server", threadRef }) : key;
++}
++
++export function readSplitLinks(snapshot: string): readonly SplitLink[] {
++  return (JSON.parse(snapshot) as SplitLink[]).map((link) => ({
++    ...link,
++    members: link.members.map((member) => ({ ...member, key: listedKey(member.key) })),
++  }));
++}
++
++/** Moves each group's threads up to its first one in the list, in panel order. */
++export function clusterSplitLinks<T>(
++  items: readonly T[],
++  links: readonly SplitLink[],
++  keyOf: (item: T) => string | null,
++): readonly T[] {
++  if (links.length === 0) return items;
++  const itemByKey = new Map(items.map((item) => [keyOf(item), item]));
++  const linkByKey = new Map(
++    links.flatMap((link) => link.members.map(({ key }) => [key, link] as const)),
++  );
++  const placed = new Set<SplitLink>();
++  return items.flatMap((item) => {
++    const key = keyOf(item);
++    const link = key === null ? undefined : linkByKey.get(key);
++    if (!link) return [item];
++    if (placed.has(link)) return [];
++    placed.add(link);
++    return link.members.flatMap((member) => itemByKey.get(member.key) ?? []);
++  });
++}
++
++/** How each listed thread of a group draws. A run of neighbours in one section shares one box. */
++export function splitRowLinks(
++  sections: ReadonlyArray<readonly string[]>,
++  links: readonly SplitLink[],
++): ReadonlyMap<string, SplitRowLink> {
++  const linkByKey = new Map(
++    links.flatMap((link) => link.members.map((member) => [member.key, { link, member }] as const)),
++  );
++  const rows = new Map<string, SplitRowLink>();
++  if (links.length === 0) return rows;
++  for (const keys of sections) {
++    for (const [index, key] of keys.entries()) {
++      const own = linkByKey.get(key);
++      if (!own) continue;
++      const joins = (other: string | undefined) =>
++        other !== undefined && linkByKey.get(other)?.link === own.link;
++      const above = joins(keys[index - 1]);
++      const below = joins(keys[index + 1]);
++      rows.set(key, {
++        color: splitColorCss(own.member.color),
++        position: above ? (below ? "middle" : "last") : below ? "first" : "only",
++        shown: own.link.shown,
++      });
++    }
++  }
++  return rows;
++}
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index ccde19cbc23..80fa133b4dd 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -7,6 +7,7 @@ import type { MessageResolver } from "../i18n/messages";
+ export type ThreadActionMenuId =
+   | "find"
+   | "open-to-side"
++  | "split-detach"
+   | "popout"
+   | "new-thread-on-branch"
+   | "turn-into-project"
+@@ -157,6 +158,8 @@ export type SidebarThreadMenuState = Omit<
+   /** Delete asks first only while the confirm setting is on, so only then does it read Delete…. */
+   readonly confirmsDelete: boolean;
+   readonly canOpenToSide?: boolean;
++  /** The thread is linked with others in a split group. */
++  readonly canSplitDetach?: boolean;
+ };
+ 
+ /**
+@@ -170,6 +173,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
+     "hand-off",
+     "popout",
+     "open-to-side",
++    "split-detach",
+     "new-thread-on-branch",
+     "project-settings",
+     "mark-unread",
+@@ -466,7 +470,14 @@ export function buildSidebarThreadMenuItems(
+       : []),
+   ];
+   const groupedItems = joinMenuGroups([
+-    state.canOpenToSide ? [{ id: "open-to-side", label: resolve(msg("Open to the side")) }] : [],
++    [
++      ...(state.canOpenToSide
++        ? [{ id: "open-to-side" as const, label: resolve(msg("Open to the side")) }]
++        : []),
++      ...(state.canSplitDetach
++        ? [{ id: "split-detach" as const, label: resolve(msg("Unlink from split")) }]
++        : []),
++    ],
+     status,
+     [
+       {
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index ae43e5fc340..abc9b5b09d8 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -2916,3 +2916,32 @@ code {
+ .messages-timeline-scroll:focus-visible {
+   outline: none;
+ }
++
++/* Split panels: each has its own color on the message box outline, the send button and the bar on
++   top. The same color marks the thread in the sidebar. */
++[data-split-tint] {
++  --split-line: color-mix(in oklch, var(--split-color), black 22%);
++}
++.dark [data-split-tint] {
++  --split-line: var(--split-color);
++}
++[data-split-tint] [data-slot="composer-shell"] {
++  --chat-composer-contrast-outline: var(--split-line);
++}
++[data-split-tint] [data-send-button] {
++  background: var(--split-color);
++  color: oklch(0.2 0.02 270);
++}
++[data-split-tint] [data-send-button]:hover {
++  background: color-mix(in oklch, var(--split-color), white 15%);
++}
++/* The art of preview builds would cover the color. */
++[data-split-tint] [data-send-button="backdrop"] > span[aria-hidden] {
++  display: none;
++}
++/* An empty message box keeps a faded send button, so the color still shows. */
++[data-split-tint] [data-send-button]:disabled {
++  background: color-mix(in oklab, var(--split-color) 32%, transparent);
++  color: var(--split-line);
++  opacity: 1;
++}
+diff --git a/apps/web/src/splitColors.test.ts b/apps/web/src/splitColors.test.ts
+new file mode 100644
+index 00000000000..314e70f23d2
+--- /dev/null
++++ b/apps/web/src/splitColors.test.ts
+@@ -0,0 +1,32 @@
++import { describe, expect, it } from "vite-plus/test";
++
++import { pickSplitColor, SPLIT_COLOR_COUNT, splitColorCss } from "./splitColors";
++
++const hue = (color: number) => Number(/ (\d+)\)$/.exec(splitColorCss(color))![1]);
++
++describe("split colors", () => {
++  it("has a hundred different colors", () => {
++    expect(SPLIT_COLOR_COUNT).toBe(100);
++    expect(new Set(Array.from({ length: 100 }, (_, index) => splitColorCss(index))).size).toBe(100);
++  });
++
++  it("keeps four panels at least 50 degrees of hue apart, whatever the draw", () => {
++    for (let seed = 0; seed < 500; seed++) {
++      let state = seed + 1;
++      const random = () => (state = (state * 16807) % 2147483647) / 2147483647;
++      const colors: number[] = [];
++      while (colors.length < 4) colors.push(pickSplitColor(colors, new Set(), random));
++      for (const [index, color] of colors.entries()) {
++        for (const other of colors.slice(index + 1)) {
++          const distance = Math.abs(hue(color) - hue(other));
++          expect(Math.min(distance, 360 - distance)).toBeGreaterThanOrEqual(50);
++        }
++      }
++    }
++  });
++
++  it("prefers colors no other group uses", () => {
++    const used = new Set(Array.from({ length: 99 }, (_, index) => index));
++    expect(pickSplitColor([], used)).toBe(99);
++  });
++});
+diff --git a/apps/web/src/splitColors.ts b/apps/web/src/splitColors.ts
+new file mode 100644
+index 00000000000..0021baee4e9
+--- /dev/null
++++ b/apps/web/src/splitColors.ts
+@@ -0,0 +1,46 @@
++/**
++ * The panel colors: 20 hues in 5 finishes, all light enough for a dark icon to sit on. Even OKLCH
++ * steps keep neighbouring hues equally bright, so no panel shouts over the others.
++ */
++const HUES = Array.from({ length: 20 }, (_, index) => index * 18 + 7);
++const FINISHES = [
++  { lightness: 0.78, chroma: 0.13 }, // clear
++  { lightness: 0.72, chroma: 0.16 }, // vivid
++  { lightness: 0.85, chroma: 0.085 }, // pastel
++  { lightness: 0.7, chroma: 0.105 }, // muted
++  { lightness: 0.82, chroma: 0.115 }, // soft
++] as const;
++
++const PALETTE = FINISHES.flatMap(({ lightness, chroma }) =>
++  HUES.map((hue) => ({ hue, css: `oklch(${lightness} ${chroma} ${hue})` })),
++);
++
++const MIN_HUE_DISTANCE = 50;
++export const SPLIT_COLOR_COUNT = PALETTE.length;
++
++export function splitColorCss(color: number): string {
++  return PALETTE[color % PALETTE.length]!.css;
++}
++
++function hueDistance(first: number, second: number) {
++  const distance = Math.abs(PALETTE[first]!.hue - PALETTE[second]!.hue) % 360;
++  return Math.min(distance, 360 - distance);
++}
++
++/**
++ * Picks a color at random among those far in hue from `beside`, the colors on screen with it, and
++ * not already used `elsewhere`. Four panels always fit at this distance.
++ */
++export function pickSplitColor(
++  beside: readonly number[],
++  elsewhere: ReadonlySet<number> = new Set(),
++  random: () => number = Math.random,
++): number {
++  const all = PALETTE.map((_, index) => index);
++  const clear = all.filter((color) =>
++    beside.every((other) => hueDistance(color, other) >= MIN_HUE_DISTANCE),
++  );
++  const fresh = clear.filter((color) => !elsewhere.has(color));
++  const choices = fresh.length > 0 ? fresh : clear.length > 0 ? clear : all;
++  return choices[Math.min(choices.length - 1, Math.floor(random() * choices.length))]!;
++}
+diff --git a/apps/web/src/splitWorkspace.test.ts b/apps/web/src/splitWorkspace.test.ts
+index cdfe147215a..71a585ebd74 100644
+--- a/apps/web/src/splitWorkspace.test.ts
++++ b/apps/web/src/splitWorkspace.test.ts
+@@ -8,9 +8,12 @@ import {
+   layoutSplitTree,
+   moveSplitPane,
+   navigateSplitLayout,
++  navigateSplitWorkspace,
+   openSplitPane,
+   promoteSplitPane,
++  recordSplitGroup,
+   restoreSplitLayout,
++  type SplitLayout,
+ } from "./splitWorkspace";
+ import { placeSplitTreePane, presetSplitTree, splitGeometry } from "./splitWorkspaceGeometry";
+ import type { ThreadRouteTarget } from "./threadRoutes";
+@@ -55,7 +58,7 @@ describe("split workspace", () => {
+     const focusFirst = navigateSplitLayout(split, server("first"), identity);
+     const remote = server("new", "remote");
+     const replaced = navigateSplitLayout(focusFirst, remote, identity);
+-    expect(replaced.panes[0]).toEqual({ id: focusFirst.active, target: remote });
++    expect(replaced.panes[0]).toEqual({ ...focusFirst.panes[0], target: remote });
+     expect(replaced.panes[1]).toBe(split.panes[1]);
+   });
+ 
+@@ -68,7 +71,7 @@ describe("split workspace", () => {
+     const layout = navigateSplitLayout(draftPane, server("first"), identity);
+     const resolved = promoteSplitPane(layout, id, thread.threadRef);
+     expect(resolved.active).toBe(initial.active);
+-    expect(resolved.panes[1]).toEqual({ id, target: thread });
++    expect(resolved.panes[1]).toEqual({ ...draftPane.panes[1], target: thread });
+     expect(openSplitPane(resolved, thread, identity).panes).toBe(resolved.panes);
+   });
+ 
+@@ -112,6 +115,66 @@ describe("split workspace", () => {
+     }
+   });
+ 
++  it("keeps each side by side as its own group and opens other threads alone", () => {
++    const pair = (first: string, second: string) =>
++      openSplitPane(
++        navigateSplitLayout(emptySplitLayout, server(first), identity),
++        server(second),
++        identity,
++      );
++    const threads = (layout: SplitLayout | undefined) =>
++      layout?.panes.map(({ target }) => target.kind === "server" && target.threadRef.threadId);
++    const one = pair("a", "b");
++    const two = pair("c", "d");
++    expect(one.groupId).toBeDefined();
++    expect(one.groupId).not.toBe(two.groupId);
++    let groups = recordSplitGroup(recordSplitGroup([], one), two);
++
++    const back = navigateSplitWorkspace(two, server("b"), identity, groups);
++    expect(back.groupId).toBe(one.groupId);
++    expect(back.active).toBe(one.panes[1]!.id);
++    const alone = navigateSplitWorkspace(back, server("x"), identity, groups);
++    expect(threads(alone)).toEqual(["x"]);
++    expect(alone.groupId).toBeUndefined();
++    groups = recordSplitGroup(groups, alone);
++    expect(groups.map(threads)).toEqual([
++      ["a", "b"],
++      ["c", "d"],
++    ]);
++
++    // A thread moves between groups, and a group left with one thread is gone.
++    groups = recordSplitGroup(groups, openSplitPane(two, server("a"), identity));
++    expect(groups.map(threads)).toEqual([["c", "d", "a"]]);
++    // Closing the second-to-last panel ends the group on screen too.
++    const closed = closeSplitPane(one, one.panes[0]!.id);
++    expect(closed.groupId).toBeUndefined();
++    expect(closed.panes[0]!.color).toBeUndefined();
++    expect(recordSplitGroup([one], closed)).toEqual([]);
++  });
++
++  it("turns a layout saved before groups existed into one", () => {
++    const { groupId: _groupId, ...saved } = openSplitPane(
++      navigateSplitLayout(emptySplitLayout, server("a"), identity),
++      server("b"),
++      identity,
++    );
++    const old = { ...saved, panes: saved.panes.map(({ id, target }) => ({ id, target })) };
++    const restored = navigateSplitWorkspace(restoreSplitLayout(old), server("a"), identity, []);
++    expect(restored.groupId).toBeDefined();
++    expect(restored.panes.every((pane) => pane.color !== undefined)).toBe(true);
++  });
++
++  it("gives each panel a clearly different color and keeps it while the group changes", () => {
++    let layout = navigateSplitLayout(emptySplitLayout, server("a"), identity);
++    expect(layout.panes[0]!.color).toBeUndefined();
++    layout = openSplitPane(layout, server("b"), identity);
++    const [first, second] = layout.panes.map((pane) => pane.color);
++    for (const id of ["c", "d"]) layout = openSplitPane(layout, server(id), identity);
++    expect(layout.panes.slice(0, 2).map((pane) => pane.color)).toEqual([first, second]);
++    expect(new Set(layout.panes.map((pane) => pane.color)).size).toBe(4);
++    expect(restoreSplitLayout(layout).panes).toEqual(layout.panes);
++  });
++
+   it("restores the order, mode and ratios while discarding invalid pane references", () => {
+     const first = navigateSplitLayout(emptySplitLayout, server("first"), identity);
+     const [pane] = first.panes;
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index 48266a2e8be..407f0dc61f6 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -24,6 +24,7 @@ import {
+   splitRatio,
+   splitTreePanes,
+ } from "./splitWorkspaceGeometry";
++import { pickSplitColor, SPLIT_COLOR_COUNT } from "./splitColors";
+ import type { ThreadRouteTarget } from "./threadRoutes";
+ 
+ export function useSplitWorkspacePreference() {
+@@ -58,6 +59,7 @@ export function useSplitWorkspaceInactiveDim() {
+ export const MAX_SPLIT_PANES = 4;
+ export const SPLIT_WORKSPACE_QUERY = "lg";
+ const storageKey = "t3code:split-workspace:v1";
++const groupsStorageKey = "t3code:split-workspace-groups:v1";
+ 
+ const targetSchema = Schema.Union([
+   Schema.Struct({
+@@ -67,7 +69,17 @@ const targetSchema = Schema.Union([
+   Schema.Struct({ kind: Schema.Literal("draft"), draftId: DraftId }),
+ ]);
+ const layoutSchema = Schema.Struct({
+-  panes: Schema.Array(Schema.Struct({ id: Schema.String, target: targetSchema })),
++  /** Set while two or more threads share the layout, which makes it a saved group. */
++  groupId: Schema.optional(Schema.String),
++  panes: Schema.Array(
++    Schema.Struct({
++      id: Schema.String,
++      target: targetSchema,
++      color: Schema.optional(
++        Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: SPLIT_COLOR_COUNT - 1 })),
++      ),
++    }),
++  ),
+   active: Schema.NullOr(Schema.String),
+   orientation: SplitAxis,
+   tree: Schema.optional(SplitTreeSchema),
+@@ -76,6 +88,8 @@ const layoutSchema = Schema.Struct({
+ });
+ export type SplitLayout = typeof layoutSchema.Type;
+ export type SplitPane = SplitLayout["panes"][number];
++const groupsSchema = Schema.Array(layoutSchema);
++const NO_GROUPS: readonly SplitLayout[] = [];
+ 
+ export const emptySplitLayout: SplitLayout = {
+   panes: [],
+@@ -89,6 +103,35 @@ export function splitTargetKey(target: ThreadRouteTarget): string {
+   return target.kind === "draft" ? `draft:${target.draftId}` : scopedThreadKey(target.threadRef);
+ }
+ 
++/**
++ * Two or more panes are a group with an id and a color each; one pane alone has neither. Returns the
++ * same layout when nothing changes.
++ */
++export function withSplitGroup(
++  layout: SplitLayout,
++  usedColors: ReadonlySet<number> = new Set(),
++): SplitLayout {
++  if (layout.panes.length < 2) {
++    if (layout.groupId === undefined && layout.panes.every((pane) => pane.color === undefined))
++      return layout;
++    const { groupId: _groupId, ...rest } = layout;
++    return { ...rest, panes: layout.panes.map(({ color: _color, ...pane }) => pane) };
++  }
++  if (layout.groupId !== undefined && layout.panes.every((pane) => pane.color !== undefined))
++    return layout;
++  const taken = layout.panes.flatMap((pane) => pane.color ?? []);
++  return {
++    ...layout,
++    groupId: layout.groupId ?? randomUUID(),
++    panes: layout.panes.map((pane) => {
++      if (pane.color !== undefined) return pane;
++      const color = pickSplitColor(taken, usedColors);
++      taken.push(color);
++      return { ...pane, color };
++    }),
++  };
++}
++
+ export function layoutSplitTree(layout: SplitLayout): SplitTree | null {
+   if (layout.tree) return layout.tree;
+   const ids = layout.panes.map((pane) => pane.id);
+@@ -144,6 +187,7 @@ export function restoreSplitLayout(layout: SplitLayout): SplitLayout {
+ }
+ 
+ let liveLayout: SplitLayout | undefined;
++let liveGroups: readonly SplitLayout[] | undefined;
+ 
+ export function readSplitLayout() {
+   return (
+@@ -152,14 +196,48 @@ export function readSplitLayout() {
+   );
+ }
+ 
++/** Every saved group, oldest first, the one on screen included. */
++export function readSplitGroups(): readonly SplitLayout[] {
++  return (
++    liveGroups ??
++    readLocalStorageValue(groupsStorageKey, NO_GROUPS, groupsSchema)
++      .map(restoreSplitLayout)
++      .filter((group) => group.groupId !== undefined && group.panes.length > 1)
++  );
++}
++
++/**
++ * Stores `layout` in place of its group. A thread is in one group at a time, so the other groups
++ * give up the threads it shows, and a group left with one thread is gone. That also covers a group
++ * whose second-to-last panel closed: a thread shown alone is in no group.
++ */
++export function recordSplitGroup(
++  groups: readonly SplitLayout[],
++  layout: SplitLayout,
++): readonly SplitLayout[] {
++  const shown = new Set(layout.panes.map((pane) => splitTargetKey(pane.target)));
++  const others = groups.flatMap((group) => {
++    if (group.groupId === layout.groupId) return [layout];
++    const rest = group.panes
++      .filter((pane) => shown.has(splitTargetKey(pane.target)))
++      .reduce((current, pane) => closeSplitPane(current, pane.id), group);
++    return rest.panes.length > 1 ? [rest] : [];
++  });
++  return layout.groupId === undefined || others.includes(layout) ? others : [...others, layout];
++}
++
+ export function readSplitDraftIds(): ReadonlySet<string> {
+   return new Set(
+-    readSplitLayout().panes.flatMap(({ target }) =>
+-      target.kind === "draft" ? [target.draftId] : [],
++    [readSplitLayout(), ...readSplitGroups()].flatMap((layout) =>
++      layout.panes.flatMap(({ target }) => (target.kind === "draft" ? [target.draftId] : [])),
+     ),
+   );
+ }
+ 
++export function splitColorsOf(groups: readonly SplitLayout[]): ReadonlySet<number> {
++  return new Set(groups.flatMap((group) => group.panes.flatMap((pane) => pane.color ?? [])));
++}
++
+ const layoutListeners = new Set<() => void>();
+ 
+ function subscribeSplitLayout(listener: () => void) {
+@@ -178,8 +256,58 @@ export function useSplitPaneKeys() {
+   );
+ }
+ 
++export interface SplitLink {
++  readonly groupId: string;
++  /** The group is the one on screen. */
++  readonly shown: boolean;
++  /** Thread keys in panel order, each with its panel's color. */
++  readonly members: ReadonlyArray<{ readonly key: string; readonly color: number }>;
++}
++
++function subscribeSplitGroups(listener: () => void) {
++  // Windows share the groups, so take over what another one saved.
++  const adopt = (event: StorageEvent) => {
++    if (event.key !== groupsStorageKey) return;
++    liveGroups = undefined;
++    listener();
++  };
++  window.addEventListener("storage", adopt);
++  const unsubscribe = subscribeSplitLayout(listener);
++  return () => {
++    window.removeEventListener("storage", adopt);
++    unsubscribe();
++  };
++}
++
++/** The saved groups as JSON, so the snapshot stays stable while only sizes or focus change. */
++export function useSplitLinksSnapshot(): string {
++  return useSyncExternalStore(subscribeSplitGroups, () => {
++    const shownId = readSplitLayout().groupId;
++    const links: SplitLink[] = readSplitGroups().map((group) => ({
++      groupId: group.groupId!,
++      shown: group.groupId === shownId,
++      members: group.panes.map((pane) => ({
++        key: splitTargetKey(pane.target),
++        color: pane.color ?? 0,
++      })),
++    }));
++    return JSON.stringify(links);
++  });
++}
++
++function storeSplitGroups(groups: readonly SplitLayout[]) {
++  liveGroups = groups;
++  try {
++    setLocalStorageItem(groupsStorageKey, groups, groupsSchema);
++  } catch {
++    // As below: the groups still work until the window closes.
++  }
++}
++
+ export function saveSplitLayout(layout: SplitLayout) {
++  const groups = readSplitGroups();
+   liveLayout = layout;
++  storeSplitGroups(recordSplitGroup(groups, layout));
+   for (const listener of layoutListeners) listener();
+   try {
+     setLocalStorageItem(storageKey, layout, layoutSchema);
+@@ -188,6 +316,18 @@ export function saveSplitLayout(layout: SplitLayout) {
+   }
+ }
+ 
++/** Takes a thread out of a group that is not on screen. */
++function removeFromSplitGroups(key: string) {
++  storeSplitGroups(
++    readSplitGroups().flatMap((group) => {
++      const pane = group.panes.find((candidate) => splitTargetKey(candidate.target) === key);
++      const rest = pane ? closeSplitPane(group, pane.id) : group;
++      return rest.panes.length > 1 ? [rest] : [];
++    }),
++  );
++  for (const listener of layoutListeners) listener();
++}
++
+ export function findSplitPane(
+   layout: SplitLayout,
+   target: ThreadRouteTarget,
+@@ -226,17 +366,39 @@ export function navigateSplitLayout(
+   };
+ }
+ 
++/**
++ * Opens a thread by navigation: in its own group when it has one, otherwise by itself. The group on
++ * screen keeps its threads either way.
++ */
++export function navigateSplitWorkspace(
++  layout: SplitLayout,
++  target: ThreadRouteTarget,
++  resolve: (target: ThreadRouteTarget) => ThreadRouteTarget,
++  groups: readonly SplitLayout[],
++): SplitLayout {
++  const home = findSplitPane(layout, target, resolve)
++    ? layout
++    : (groups.find((group) => findSplitPane(group, target, resolve)) ??
++      (layout.panes.length > 1 ? emptySplitLayout : layout));
++  // A layout saved before groups existed becomes one here.
++  return withSplitGroup(navigateSplitLayout(home, target, resolve), splitColorsOf(groups));
++}
++
+ export function openSplitPane(
+   layout: SplitLayout,
+   target: ThreadRouteTarget,
+   resolve: (target: ThreadRouteTarget) => ThreadRouteTarget,
+   placement?: { paneId: string; edge: SplitEdge },
++  usedColors?: ReadonlySet<number>,
+ ): SplitLayout {
+   const existing = findSplitPane(layout, target, resolve);
+   if (existing) return { ...layout, active: existing.id };
+   if (layout.panes.length >= MAX_SPLIT_PANES) return layout;
+   const id = randomUUID();
+-  const next = { ...layout, panes: [...layout.panes, { id, target }], active: id };
++  const next = withSplitGroup(
++    { ...layout, panes: [...layout.panes, { id, target }], active: id },
++    usedColors,
++  );
+   const tree = layoutSplitTree(layout);
+   if (!tree || (!placement && !layout.tree)) return next;
+   const destination = placement?.paneId ?? layout.active;
+@@ -251,12 +413,12 @@ export function closeSplitPane(layout: SplitLayout, id: string): SplitLayout {
+   const panes = layout.panes.filter((pane) => pane.id !== id);
+   const { tree, ...rest } = layout;
+   const remaining = tree ? removeSplitTreePane(tree, id) : null;
+-  return {
++  return withSplitGroup({
+     ...rest,
+     ...(remaining ? { tree: remaining } : {}),
+     panes,
+     active: layout.active === id ? ((panes[index] ?? panes[index - 1])?.id ?? null) : layout.active,
+-  };
++  });
+ }
+ 
+ export function moveSplitPane(
+@@ -289,6 +451,16 @@ export function promoteSplitPane(layout: SplitLayout, id: string, threadRef: Sco
+ 
+ export const SPLIT_OPEN_EVENT = "t3code:split-open";
+ export const SPLIT_JUMP_EVENT = "t3code:split-jump";
++export const SPLIT_DETACH_EVENT = "t3code:split-detach";
++
++/** Unlinks a thread from its group. The workspace closes its panel when the group is on screen. */
++export function detachSplitThread(key: string) {
++  const handled = !window.dispatchEvent(
++    new CustomEvent<string>(SPLIT_DETACH_EVENT, { cancelable: true, detail: key }),
++  );
++  if (!handled) removeFromSplitGroups(key);
++}
++
+ export const SPLIT_NEW_THREAD_EVENT = "t3code:split-new-thread";
+ const SPLIT_NEW_THREAD_DRAG_TYPE = "application/x-t3code-new-split-thread";
+ 
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+new file mode 100644
+index 00000000000..cf8887c1217
+--- /dev/null
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -0,0 +1,136 @@
++/// <reference lib="dom" />
++import { expect } from "e2e";
++
++import { test, WEB } from "./t3.ts";
++
++test(
++  "Each side by side stays a linked, colored group in the sidebar",
++  WEB,
++  async ({ app, browser, screen, t3 }) => {
++    const project = await t3.project("Group project");
++    const make = (title: string) =>
++      t3.thread({ project, title, messages: [`${title} history`], model: "showcase" });
++    const [alpha, bravo, loner, charlie, delta] = await Promise.all([
++      make("Alpha"),
++      make("Bravo"),
++      make("Loner"),
++      make("Charlie"),
++      make("Delta"),
++    ]);
++    await browser.setViewport({ width: 1440, height: 950 });
++    await t3.open("/settings/labs");
++    await screen.getByRole("button", "I understand", { exact: true }).click();
++    await screen.getByRole("switch", "Split Workspace", { exact: true }).click();
++
++    const panels = browser.locator("[data-split-pane]:not([hidden])");
++    const row = (threadId: string) => browser.locator(`[data-sidebar-row$=":${threadId}"]`);
++    const chooseFromMenu = async (threadId: string, item: string) => {
++      const selector = `[data-sidebar-row$=":${threadId}"]`;
++      await browser.locator(selector).waitFor();
++      await browser.evaluate((target) => {
++        const element = document.querySelector(target)!;
++        const box = element.getBoundingClientRect();
++        element.dispatchEvent(
++          new MouseEvent("contextmenu", {
++            bubbles: true,
++            cancelable: true,
++            button: 2,
++            clientX: box.left + box.width / 2,
++            clientY: box.top + box.height / 2,
++          }),
++        );
++        return null;
++      }, selector);
++      await screen.getByRole("menuitem", item, { exact: true }).click();
++      // The closing menu still takes the next click.
++      await expect(browser.locator('[role="menu"]')).toHaveCount(0);
++    };
++    const titles = () =>
++      browser.evaluate(() =>
++        [
++          ...document.querySelectorAll(
++            '[data-split-pane]:not([hidden]) [data-testid="composer-editor"]',
++          ),
++        ].map((box) => box.getAttribute("aria-label")!.replace("Message ", "")),
++      );
++    // Every boxed sidebar row, top to bottom: its thread and its place in the box.
++    const boxes = () =>
++      browser.evaluate(() =>
++        [...document.querySelectorAll<HTMLElement>("[data-split-link]")].map((item) => [
++          item.dataset.threadItem!.slice(item.dataset.threadItem!.indexOf(":") + 1),
++          item.dataset.splitLink!,
++        ]),
++      );
++
++    await t3.open(alpha);
++    await expect(panels).toHaveCount(1);
++    await chooseFromMenu(bravo.threadId, "Open to the side");
++    await expect(panels).toHaveCount(2);
++    expect(await boxes()).toEqual([
++      [alpha.threadId, "first"],
++      [bravo.threadId, "last"],
++    ]);
++
++    // An unlinked thread opens alone and leaves the group linked.
++    await row(loner.threadId).click();
++    await expect(panels).toHaveCount(1);
++    expect(await titles()).toEqual(["Loner"]);
++    expect(await boxes()).toHaveLength(2);
++
++    await row(charlie.threadId).click();
++    await screen.getByRole("textbox", "Message Charlie", { exact: true }).waitFor();
++    await chooseFromMenu(delta.threadId, "Open to the side");
++    await expect(panels).toHaveCount(2);
++    const linked = await boxes();
++    expect(linked).toHaveLength(4);
++    expect(linked.map(([, place]) => place)).toEqual(["first", "last", "first", "last"]);
++    await app.screenshot("split-groups-two");
++
++    // Any member brings its whole group back.
++    await row(bravo.threadId).click();
++    await expect(panels).toHaveCount(2);
++    expect(await titles()).toEqual(["Alpha", "Bravo"]);
++    await expect(
++      browser.locator("[data-split-active]").getByRole("textbox", "Message Bravo", { exact: true }),
++    ).toBeVisible();
++
++    const colors = await browser.evaluate(
++      (ids) => {
++        const paneColors = [...document.querySelectorAll<HTMLElement>("[data-split-tint]")].map(
++          (pane) => pane.style.getPropertyValue("--split-color"),
++        );
++        const rowColors = ids.map((id) =>
++          document
++            .querySelector<HTMLElement>(`[data-thread-item$=":${id}"] > span`)!
++            .style.getPropertyValue("--split-color"),
++        );
++        const outlines = [
++          ...document.querySelectorAll('[data-split-tint] [data-slot="composer-host"]'),
++        ].map((host) => getComputedStyle(host, "::after").borderTopColor);
++        return { paneColors, rowColors, outlines };
++      },
++      [alpha.threadId, bravo.threadId],
++    );
++    expect(colors.paneColors).toHaveLength(2);
++    expect(new Set(colors.paneColors).size).toBe(2);
++    expect(colors.rowColors).toEqual(colors.paneColors);
++    expect(new Set(colors.outlines).size).toBe(2);
++    await screen.getByRole("textbox", "Message Bravo", { exact: true }).click();
++    await browser.keyboard.type("Colored send button");
++    await app.screenshot("split-groups-colors");
++
++    await browser.reload();
++    await expect(panels).toHaveCount(2);
++    expect(await titles()).toEqual(["Alpha", "Bravo"]);
++    expect(await boxes()).toEqual(linked);
++
++    // Unlinking works for the group on screen and for one that is not.
++    await chooseFromMenu(delta.threadId, "Unlink from split");
++    await expect(browser.locator("[data-split-link]")).toHaveCount(2);
++    await expect(panels).toHaveCount(2);
++    await chooseFromMenu(bravo.threadId, "Unlink from split");
++    await expect(panels).toHaveCount(1);
++    await expect(browser.locator("[data-split-link]")).toHaveCount(0);
++    expect(await titles()).toEqual(["Alpha"]);
++  },
++);
+diff --git a/scripts/scenarios/split-workspace.e2e.ts b/scripts/scenarios/split-workspace.e2e.ts
+index a3b4a4388d5..fd31e9205bd 100644
+--- a/scripts/scenarios/split-workspace.e2e.ts
++++ b/scripts/scenarios/split-workspace.e2e.ts
+@@ -157,7 +157,8 @@ test(
+     await browser.mouse.up();
+     await expect(panels).toHaveCount(3);
+     await expect(preview).toHaveCount(0);
+-    await expect(browser.locator("[data-split-active]")).toHaveAttribute("style", dockBounds!);
++    const opened = await browser.locator("[data-split-active]").getAttribute("style");
++    expect(opened!.startsWith(dockBounds!)).toBe(true);
+ 
+     const chooseLayout = async (label: string) => {
+       await screen.getByRole("button", "Choose panel layout", { exact: true }).first().click();
+@@ -332,8 +333,8 @@ test(
+     await t3.open(first);
+     await firstEditor.press(newThreadShortcut);
+     await expect(placementDialog).toBeVisible();
+-    await placementDialog.getByRole("button", "Use active panel", { exact: true }).click();
+-    await expect(panels).toHaveCount(3);
++    await placementDialog.getByRole("button", "Open on its own", { exact: true }).click();
++    await expect(panels).toHaveCount(1);
+     await browser.waitForURL(/\/draft\//);
+     const draftPaneId = await draft.getAttribute("data-split-pane");
+     const draftComposer = browser
+@@ -345,7 +346,7 @@ test(
+     await newThreadButton.click();
+     await browser.keyboard.up("Shift");
+     await expect(placementDialog).toBeVisible();
+-    await placementDialog.getByRole("button", "Use active panel", { exact: true }).click();
++    await placementDialog.getByRole("button", "Open on its own", { exact: true }).click();
+     await expect(placementDialog).toHaveCount(0);
+     await expect(draftComposer).toBeFocused();
+     await browser.keyboard.type("Ready to chat");

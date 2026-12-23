@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:15:54 -0800
+Subject: [PATCH 09/17] Mark the sidebar threads that are open in a panel
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.tsx           |  5 +++++
+ .../components/sidebar/SidebarSplitBlock.tsx  | 10 +++++++--
+ .../components/sidebar/SidebarThreadRow.tsx   | 21 +++++++++++++++++++
+ .../src/components/sidebar/splitLinks.test.ts | 13 ++++++++++--
+ apps/web/src/components/sidebar/splitLinks.ts | 11 ++++++++++
+ apps/web/src/splitWorkspace.ts                | 10 +++++++--
+ scripts/scenarios/split-groups.e2e.ts         | 12 +++++++++++
+ 7 files changed, 76 insertions(+), 6 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 1ded5bbdfa2..c7ef67b77ed 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -164,6 +164,7 @@ import {
+ } from "../splitWorkspace";
+ import {
+   markSplitRows,
++  openPanelColors,
+   readSplitLinks,
+   sectionSplitLinks,
+   splitRowAt,
+@@ -1569,6 +1570,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     [pinnedThreads.map(splitLinkKey), activeThreads.map(splitLinkKey)],
+     splitLinks,
+   );
++  // A narrow window shows one thread at a time, whose row is already highlighted.
++  const panelColorByKey = openPanelColors(splitWide ? splitLinks : []);
+   const [collapsedSplitIds, toggleSplitGroupNow] = useCollapsedSplitGroups();
+   const toggleSplitGroup = useStableCallback(toggleSplitGroupNow);
+   // Project folders order their own rows, so a split has no header there.
+@@ -4317,6 +4320,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           groupTint={
+                             groupTintEnabled ? groupIconColor(outline?.group.icon) : undefined
+                           }
++                          panelColor={panelColorByKey.get(threadKey)}
+                           splitColor={splitRowLinkByKey.get(threadKey)?.color}
+                           splitPosition={splitRowLinkByKey.get(threadKey)?.position}
+                           splitShown={splitRowLinkByKey.get(threadKey)?.shown}
+@@ -4524,6 +4528,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               contextDrag={isContextDrag}
+                               members={split.box.map((key) => threadByKey.get(key)!)}
+                               colors={split.box.map((key) => splitRowLinkByKey.get(key)!.color)}
++                              open={split.box.map((key) => panelColorByKey.has(key))}
+                               shown={split.shown}
+                               onToggle={toggleSplitGroup}
+                             />,
+diff --git a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+index 0ea64eade58..566ac7778ba 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+@@ -24,6 +24,8 @@ export function SidebarSplitBlock(props: {
+   contextDrag: boolean;
+   members: readonly EnvironmentThreadShell[];
+   colors: readonly string[];
++  /** Which members a panel shows now. */
++  open: readonly boolean[];
+   shown: boolean;
+   onToggle: (groupId: string) => void;
+ }): ReactNode {
+@@ -58,8 +60,12 @@ export function SidebarSplitBlock(props: {
+         aria-hidden
+         className="pointer-events-none absolute inset-y-1.5 start-0.5 z-20 flex w-1 flex-col gap-0.5"
+       >
+-        {props.colors.map((color) => (
+-          <span key={color} className="flex-1 rounded-full" style={{ background: color }} />
++        {props.colors.map((color, index) => (
++          <span
++            key={color}
++            className={cn("flex-1 rounded-full", !props.open[index] && "opacity-35")}
++            style={{ background: color }}
++          />
+         ))}
+       </span>
+       <button
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 489b6f9d3c6..d8a333d2311 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -43,6 +43,7 @@ import {
+ 
+ import type { TimestampFormat } from "@t3tools/contracts/settings";
+ import {
++  Columns2Icon,
+   AlarmClockIcon,
+   AlarmClockOffIcon,
+   ArrowRightLeftIcon,
+@@ -895,6 +896,8 @@ type SidebarThreadRowProps = {
+   activeGroup?: boolean | undefined;
+   /** Outline rows: the group's color, drawn behind the row. */
+   groupTint?: ProjectIconColor | undefined;
++  /** A split panel shows this thread now: the panel's color. */
++  panelColor?: string | undefined;
+   /** Cards linked in a split group: the panel's color, and the row's place in the group's box. */
+   splitColor?: string | undefined;
+   splitPosition?: SplitRowPosition | undefined;
+@@ -1315,6 +1318,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+     }
+   };
+ 
++  // A row being dragged has its own surface.
++  const panelColor = props.sortable?.isDragging ? undefined : props.panelColor;
++  const openPanelIcon = panelColor ? (
++    <span className="flex shrink-0 items-center text-sidebar-foreground">
++      <Columns2Icon aria-hidden className="size-3.5" />
++      <span className="sr-only">{gt`Open in a panel`}</span>
++    </span>
++  ) : null;
+   const rowSurfaceClassName = cn(
+     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+     variantAction === "unsettle" &&
+@@ -1332,6 +1343,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+     shouldRecede &&
+       (status === "preparing" || status === "working") &&
+       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
++    // A gradient, so the tint lies over the highlighted and hovered backgrounds.
++    panelColor &&
++      "bg-linear-to-b from-(--panel-color)/18 to-(--panel-color)/18 text-sidebar-foreground opacity-100 inset-ring-1 inset-ring-(--panel-color)/55",
+     isFileDragOver && "ring-1 ring-inset ring-primary/70",
+     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
+     props.sortable?.isDragging &&
+@@ -1975,6 +1989,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+                     : "sidebar-row-slim"
+               }
+               aria-busy={isRegeneratingTitle || undefined}
++              data-open-panel={panelColor ? "" : undefined}
++              style={panelColor ? ({ "--panel-color": panelColor } as CSSProperties) : undefined}
+               className={cn(
+                 rowSurfaceClassName,
+                 outline && skipOffscreenClassName,
+@@ -2026,6 +2042,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+             ) : null}
+             {pinIndicator}
+             {hostPressureIcon}
++            {openPanelIcon}
+             {multiline || !shows("terminals") ? null : terminalStatusIcon}
+             {multiline || !shows("issues") ? null : issueBadge}
+             {isRegeneratingTitle ? (
+@@ -2228,6 +2245,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           className={cn(
+             "pointer-events-none absolute bottom-1.5 start-0.5 z-20 w-1 rounded-full bg-(--split-color)",
+             props.splitHeaderGroupId ? "top-8.5" : "top-1.5",
++            !panelColor && "opacity-35",
+           )}
+           style={{ "--split-color": props.splitColor } as CSSProperties}
+         />
+@@ -2246,6 +2264,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+             aria-current={accessibility.current}
+             data-testid="sidebar-row-card"
+             aria-busy={isRegeneratingTitle || undefined}
++            data-open-panel={panelColor ? "" : undefined}
++            style={panelColor ? ({ "--panel-color": panelColor } as CSSProperties) : undefined}
+             className={rowSurfaceClassName}
+             onClick={handleClick}
+             onPointerEnter={intentPrefetch.onPointerEnter}
+@@ -2288,6 +2308,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+               {hostPressureIcon}
+               {renderLine("top", topTokens.slice(leadingTopTokens))}
+             </div>
++            {openPanelIcon}
+             {sortable?.isDragging ? (
+               dragDestination
+             ) : (
+diff --git a/apps/web/src/components/sidebar/splitLinks.test.ts b/apps/web/src/components/sidebar/splitLinks.test.ts
+index ac2b5a9bdcd..dc08b0d7e66 100644
+--- a/apps/web/src/components/sidebar/splitLinks.test.ts
++++ b/apps/web/src/components/sidebar/splitLinks.test.ts
+@@ -1,12 +1,13 @@
+ import { describe, expect, it } from "vite-plus/test";
+ 
+ import type { SplitLink } from "../../splitWorkspace";
+-import { clusterSplitLinks, sectionSplitLinks, splitRowLinks } from "./splitLinks";
++import { splitColorCss } from "../../splitColors";
++import { clusterSplitLinks, openPanelColors, sectionSplitLinks, splitRowLinks } from "./splitLinks";
+ 
+ const link = (groupId: string, keys: readonly string[], shown = false): SplitLink => ({
+   groupId,
+   shown,
+-  members: keys.map((key, color) => ({ key, color })),
++  members: keys.map((key, color) => ({ key, color, open: shown && color < 2 })),
+ });
+ 
+ describe("split links", () => {
+@@ -28,6 +29,14 @@ describe("split links", () => {
+     expect(sections).toEqual({ pinned: ["q", "a", "p", "b"], active: ["c", "d", "x"] });
+   });
+ 
++  it("colors only the threads that a panel shows", () => {
++    const links = [link("one", ["a", "b", "c"], true), link("two", ["d", "e"])];
++    expect([...openPanelColors(links)]).toEqual([
++      ["a", splitColorCss(0)],
++      ["b", splitColorCss(1)],
++    ]);
++  });
++
+   it("draws one box per run of neighbours and keeps adjacent groups apart", () => {
+     const rows = splitRowLinks(
+       [["p"], ["a", "b", "c", "d", "e", "x"]],
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index 2924daa34df..8ac91fb2faa 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -75,6 +75,17 @@ export function sectionSplitLinks<T>(
+   };
+ }
+ 
++/** The color of each thread that a panel shows now. */
++export function openPanelColors(links: readonly SplitLink[]): ReadonlyMap<string, string> {
++  return new Map(
++    links.flatMap((link) =>
++      link.members.flatMap(({ key, color, open }) =>
++        open ? [[key, splitColorCss(color)] as const] : [],
++      ),
++    ),
++  );
++}
++
+ /** How each listed thread of a group draws. A run of neighbours in one section shares one box. */
+ export function splitRowLinks(
+   sections: ReadonlyArray<ReadonlyArray<string | null>>,
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index 0473fe0c121..34f090913e7 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -347,8 +347,12 @@ export interface SplitLink {
+   readonly groupId: string;
+   /** One of the group's threads is on screen. */
+   readonly shown: boolean;
+-  /** Thread keys, open panels first, each with its color. */
+-  readonly members: ReadonlyArray<{ readonly key: string; readonly color: number }>;
++  /** Thread keys, open panels first, each with its color and whether a panel shows it now. */
++  readonly members: ReadonlyArray<{
++    readonly key: string;
++    readonly color: number;
++    readonly open: boolean;
++  }>;
+ }
+ 
+ function subscribeSplitGroups(listener: () => void) {
+@@ -391,12 +395,14 @@ export function useCollapsedSplitGroups() {
+ export function useSplitLinksSnapshot(): string {
+   return useSyncExternalStore(subscribeSplitGroups, () => {
+     const { panes } = readSplitLayout();
++    const openKeys = new Set(panes.map((pane) => splitTargetKey(pane.target)));
+     const links: SplitLink[] = readSplitGroups().map((group) => ({
+       groupId: group.groupId!,
+       shown: panes.some((pane) => findSplitMember(group, splitTargetKey(pane.target))),
+       members: splitMembers(group).map(({ target, color }) => ({
+         key: splitTargetKey(target),
+         color: color ?? 0,
++        open: openKeys.has(splitTargetKey(target)),
+       })),
+     }));
+     return JSON.stringify(links);
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index d078163b30f..bed7e95ee50 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -66,6 +66,16 @@ test(
+         ]),
+       );
+ 
++    // The titles of the rows marked as open in a panel.
++    const marked = () =>
++      browser.evaluate(
++        (names) =>
++          [...document.querySelectorAll("[data-open-panel]")]
++            .map((item) => names.find((name) => item.textContent?.includes(name)) ?? "")
++            .toSorted(),
++        ["Alpha", "Bravo", "Charlie", "Delta", "Loner"],
++      );
++
+     await t3.open(alpha);
+     await expect(panels).toHaveCount(1);
+     await chooseFromMenu(bravo.threadId, "Open to the side");
+@@ -192,6 +202,7 @@ test(
+     await browser.reload();
+     await expect(browser.locator("[data-split-link]")).toHaveCount(5);
+     expect(await groupOf(loner.threadId)).toEqual(three);
++    await expect.poll(marked).toEqual(["Alpha", "Bravo"]);
+     await app.screenshot("split-groups-dragged-in");
+     await chooseFromMenu(loner.threadId, "Ungroup");
+     await expect(browser.locator("[data-split-link]")).toHaveCount(4);
+@@ -246,6 +257,7 @@ test(
+     const [shown] = await titles();
+     const [open, shut] = shown === "Alpha" ? [alpha, bravo] : [bravo, alpha];
+     await expect(browser.locator("[data-split-tint]")).toHaveCount(1);
++    await expect.poll(marked).toEqual([shown!]);
+     await app.screenshot("split-groups-panel-closed");
+     await row(shut.threadId).click();
+     await expect(panels).toHaveCount(1);

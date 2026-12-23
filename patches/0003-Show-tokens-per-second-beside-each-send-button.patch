@@ -1,0 +1,571 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:37:54 -0800
+Subject: [PATCH 03/17] Show tokens per second beside each send button
+
+Live from Claude's per-request usage reports, or estimated from reply text
+when a provider sends none, then the whole turn's counted speed without tools.
+Threads linked in a split also stay with their group while they work.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.tsx           |  14 +-
+ apps/web/src/components/chat/ChatComposer.tsx |   8 +
+ .../src/components/chat/TokenSpeedMeter.tsx   |  87 +++++++++
+ .../components/chat/tokenSpeed.logic.test.ts  | 122 ++++++++++++
+ .../src/components/chat/tokenSpeed.logic.ts   | 180 ++++++++++++++++++
+ scripts/scenarios/token-speed.e2e.ts          |  56 ++++++
+ 6 files changed, 465 insertions(+), 2 deletions(-)
+ create mode 100644 apps/web/src/components/chat/TokenSpeedMeter.tsx
+ create mode 100644 apps/web/src/components/chat/tokenSpeed.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/tokenSpeed.logic.ts
+ create mode 100644 scripts/scenarios/token-speed.e2e.ts
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 57244ab3db4..51984514433 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -451,6 +451,8 @@ interface SidebarThreadPartitionInput {
+   readonly connectedEnvironmentIds: readonly EnvironmentId[];
+   readonly optimisticDrop: SidebarOptimisticDrop | null;
+   readonly workingShelfEnabled: boolean;
++  /** Linked threads stay with their group while they work. */
++  readonly splitLinks: readonly SplitLink[];
+   /** Boring mode: folders list active threads by the user's latest message. */
+   readonly sortActiveBySend: boolean;
+   // Snooze wakes and the Working shelf's exit grace depend on the clock, so the
+@@ -613,6 +615,7 @@ function useSidebarThreads(input: {
+     connectedEnvironmentIds,
+     optimisticDrop,
+     workingShelfEnabled,
++    splitLinks: input.splitLinks,
+     sortActiveBySend: folderGroups !== null,
+     clockKey: `${snoozeWakeClock}:${inboxReturnsVersion}`,
+   });
+@@ -772,6 +775,9 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+     workingShelfEnabled,
+     sortActiveBySend,
+   } = input;
++  const linkedKeys = new Set(
++    input.splitLinks.flatMap((link) => link.members.map((member) => member.key)),
++  );
+   const preciseNow = new Date().toISOString();
+   const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
+   // Availability gates dragging only; sorting stays consistent across clients.
+@@ -782,7 +788,8 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+     delegatedUnderParent,
+     workingShelfEnabled,
+     sortActiveBySend,
+-    isWorking: inboxObservation.isWorking,
++    isWorking: (thread) =>
++      !linkedKeys.has(threadShellKey(thread)) && inboxObservation.isWorking(thread),
+     inboxReturnAt: inboxObservation.returnedAt,
+     overrideThread:
+       optimisticDrop === null
+@@ -818,7 +825,10 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+                 ? "pinned"
+                 : optimisticDrop.section === "settled"
+                   ? "settled"
+-                  : workingShelfEnabled && !grouped.group && isThreadWorking(projected)
++                  : workingShelfEnabled &&
++                      !grouped.group &&
++                      !linkedKeys.has(threadKey) &&
++                      isThreadWorking(projected)
+                     ? "working"
+                     : "active";
+             return {
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 7f731f242e7..1eaa5544c8e 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -284,6 +284,7 @@ import {
+   type ComposerStopHandle,
+ } from "./ComposerPrimaryActions";
+ import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
++import { TokenSpeedMeter } from "./TokenSpeedMeter";
+ import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
+ import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
+ import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
+@@ -5323,6 +5324,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                   >
+                     {composerControls}
+                   </div>
++                  {activeThreadId && !isComposerPrimaryActionsCompact ? (
++                    <TokenSpeedMeter
++                      key={`speed:${environmentId}:${activeThreadId}`}
++                      threadRef={scopeThreadRef(environmentId, activeThreadId)}
++                      running={phase === "running" && !draftRunsLocally}
++                    />
++                  ) : null}
+                   <ComposerFooterPrimaryActions
+                     // Stop state belongs to one thread; the composer stays mounted across threads.
+                     key={`${environmentId}:${activeThreadId ?? "new"}`}
+diff --git a/apps/web/src/components/chat/TokenSpeedMeter.tsx b/apps/web/src/components/chat/TokenSpeedMeter.tsx
+new file mode 100644
+index 00000000000..60e598a14d9
+--- /dev/null
++++ b/apps/web/src/components/chat/TokenSpeedMeter.tsx
+@@ -0,0 +1,87 @@
++import type { ScopedThreadRef } from "@t3tools/contracts";
++import { keptProviderTurns } from "@t3tools/client-runtime/state/context-window";
++import { useGT } from "gt-react";
++import { useEffect, useState } from "react";
++
++import { cn } from "../../lib/utils";
++import { appAtomRegistry } from "../../rpc/atomRegistry";
++import { useQuietThreadProjection } from "../../state/entities";
++import { environmentThreadDetails } from "../../state/threads";
++import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
++import { createLiveTokenSpeed, finishedTokenSpeed } from "./tokenSpeed.logic";
++
++const REFRESH_MS = 500;
++
++/** Watches the turn outside React, so text arriving many times a second renders nothing here. */
++function useLiveTokenSpeed(threadRef: ScopedThreadRef, running: boolean): string | null {
++  const [label, setLabel] = useState<string | null>(null);
++  const [wasRunning, setWasRunning] = useState(running);
++  if (wasRunning !== running) {
++    setWasRunning(running);
++    if (running) setLabel(null);
++  }
++  const { environmentId, threadId } = threadRef;
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- samples the running turn's usage and text on a timer
++  useEffect(() => {
++    if (!running) return;
++    const meter = createLiveTokenSpeed();
++    const unsubscribe = appAtomRegistry.subscribe(
++      environmentThreadDetails.threadAtom({ environmentId, threadId }),
++      (thread) => {
++        if (thread) meter.observe(thread.projection);
++      },
++      { immediate: true },
++    );
++    const refresh = () => {
++      const speed = meter.read();
++      if (speed) setLabel(`${speed.counted ? "" : "~"}${wholeSpeed(speed.tokensPerSecond)}`);
++    };
++    const timer = setInterval(refresh, REFRESH_MS);
++    return () => {
++      clearInterval(timer);
++      unsubscribe();
++      // A short reply can end between two readings.
++      refresh();
++    };
++  }, [environmentId, running, threadId]);
++  return label;
++}
++
++const wholeSpeed = (tokensPerSecond: number) => Math.max(1, Math.round(tokensPerSecond));
++
++/** Tokens per second beside the send button: live while the agent works, then for the whole turn. */
++export function TokenSpeedMeter(props: { threadRef: ScopedThreadRef; running: boolean }) {
++  const gt = useGT();
++  const live = useLiveTokenSpeed(props.threadRef, props.running);
++  const projection = useQuietThreadProjection(props.threadRef)?.projection;
++  const finished =
++    props.running || !projection
++      ? null
++      : finishedTokenSpeed(keptProviderTurns(projection), projection.turnItems);
++  if (finished === null && live === null && !props.running) return null;
++  const label = finished === null ? (live ?? "–") : String(wholeSpeed(finished));
++  return (
++    <Tooltip>
++      <TooltipTrigger
++        render={
++          <span
++            data-token-speed={finished === null ? "live" : "finished"}
++            className={cn(
++              "min-w-16 shrink-0 cursor-default text-end text-xs tabular-nums whitespace-nowrap max-sm:hidden",
++              props.running ? "text-(--split-line,var(--foreground))" : "text-muted-foreground",
++            )}
++          />
++        }
++      >
++        {gt`${{ speed: label }} tok/s`}
++      </TooltipTrigger>
++      <TooltipPopup side="top">
++        {finished !== null
++          ? gt`Last turn: tokens the model wrote, over its own time without tools.`
++          : label.startsWith("~")
++            ? gt`Estimated from the text of the reply.`
++            : gt`How fast the model has been writing in the last few seconds.`}
++      </TooltipPopup>
++    </Tooltip>
++  );
++}
+diff --git a/apps/web/src/components/chat/tokenSpeed.logic.test.ts b/apps/web/src/components/chat/tokenSpeed.logic.test.ts
+new file mode 100644
+index 00000000000..8a397a12921
+--- /dev/null
++++ b/apps/web/src/components/chat/tokenSpeed.logic.test.ts
+@@ -0,0 +1,122 @@
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import * as DateTime from "effect/DateTime";
++import { describe, expect, it } from "vite-plus/test";
++
++import { createLiveTokenSpeed, finishedTokenSpeed } from "./tokenSpeed.logic";
++
++const at = (seconds: number) => DateTime.makeUnsafe(seconds * 1_000);
++const turn = (fields: object = {}) =>
++  ({
++    id: "turn",
++    startedAt: at(0),
++    completedAt: at(100),
++    turnTokenUsage: { usageStatus: "complete", inputTokens: 1, outputTokens: 1_000 },
++    ...fields,
++  }) as unknown as ThreadStructure["providerTurns"][number];
++const item = (type: string, from: number, to: number, fields: object = {}) =>
++  ({
++    type,
++    providerTurnId: "turn",
++    startedAt: at(from),
++    completedAt: at(to),
++    ...fields,
++  }) as unknown as ThreadStructure["turnItems"][number];
++
++type Live = Parameters<ReturnType<typeof createLiveTokenSpeed>["observe"]>[0];
++const live = (turnFields: object, items: readonly object[] = []) =>
++  ({
++    providerTurns: [{ id: "turn", status: "running", ...turnFields }],
++    turnItems: items.map((fields) => ({
++      type: "assistant_message",
++      providerTurnId: "turn",
++      ...fields,
++    })),
++  }) as unknown as Live;
++const usage = (inputTokens: number, outputTokens: number, seconds: number) => ({
++  tokenUsage: {
++    usedTokens: inputTokens + outputTokens,
++    inputTokens,
++    outputTokens,
++    updatedAt: DateTime.formatIso(at(seconds)),
++  },
++});
++const reply = (length: number, from: number, to: number, fields: object = {}) => ({
++  id: "reply",
++  text: "x".repeat(length),
++  startedAt: at(from),
++  updatedAt: at(to),
++  ...fields,
++});
++
++describe("live token speed", () => {
++  it("counts exactly between a request's two reports, leaving out the tools between requests", () => {
++    const meter = createLiveTokenSpeed();
++    meter.observe(live(usage(80_033, 5, 0)));
++    expect(meter.read()).toBeNull();
++    meter.observe(live(usage(80_033, 805, 8)));
++    // A repeated report adds nothing.
++    meter.observe(live(usage(80_033, 805, 9)));
++    expect(meter.read()).toEqual({ tokensPerSecond: 100, counted: true });
++    // A minute of tools, then a faster request replaces the old reading.
++    meter.observe(live(usage(82_880, 10, 69)));
++    meter.observe(live(usage(82_880, 1_010, 74)));
++    expect(meter.read()).toEqual({ tokensPerSecond: 200, counted: true });
++  });
++
++  it("estimates from reply text when reports have no opening, as with Codex", () => {
++    const meter = createLiveTokenSpeed();
++    meter.observe(live(usage(1_000, 900, 1)));
++    meter.observe(live(usage(2_000, 900, 2)));
++    expect(meter.read()).toBeNull();
++    meter.observe(live(usage(2_000, 900, 2), [reply(400, 2, 4)]));
++    expect(meter.read()).toEqual({ tokensPerSecond: 50, counted: false });
++    // The message stayed open through a long tool: that time says nothing.
++    meter.observe(live({}, [reply(800, 2, 60)]));
++    expect(meter.read()).toEqual({ tokensPerSecond: 50, counted: false });
++    meter.observe(live({}, [reply(2_400, 2, 64)]));
++    expect(meter.read()).toEqual({ tokensPerSecond: 100, counted: false });
++  });
++
++  it("ignores thinking and other turns, and starts over with a new turn", () => {
++    const meter = createLiveTokenSpeed();
++    meter.observe(
++      live({}, [
++        reply(400, 0, 2, { type: "reasoning" }),
++        reply(400, 0, 2, { providerTurnId: "old" }),
++      ]),
++    );
++    expect(meter.read()).toBeNull();
++    meter.observe(live({}, [reply(400, 0, 2)]));
++    expect(meter.read()).not.toBeNull();
++    meter.observe(live({ id: "next" }));
++    expect(meter.read()).toBeNull();
++  });
++});
++
++describe("finished token speed", () => {
++  it("leaves out time spent only in tools, counting overlaps once", () => {
++    const items = [
++      item("user_message", 0, 0),
++      item("reasoning", 0, 10),
++      item("command_execution", 10, 50),
++      item("web_search", 30, 60),
++      // Written while a background command kept running.
++      item("command_execution", 60, 100),
++      item("assistant_message", 70, 100),
++    ];
++    // 50 s of tools, then 10 s of the last command alone: 40 s are the model's.
++    expect(finishedTokenSpeed([turn()], items)).toBeCloseTo(25);
++  });
++
++  it("uses the newest turn and shows nothing it cannot know", () => {
++    const text = [item("assistant_message", 0, 100)];
++    expect(finishedTokenSpeed([turn()], text)).toBeCloseTo(10);
++    const next = turn({ id: "next", startedAt: at(200), completedAt: null });
++    expect(finishedTokenSpeed([turn(), next], text)).toBeNull();
++    expect(finishedTokenSpeed([turn({ turnTokenUsage: undefined })], text)).toBeNull();
++    expect(
++      finishedTokenSpeed([turn()], [item("assistant_message", 0, 100, { deferredWork: {} })]),
++    ).toBeNull();
++    expect(finishedTokenSpeed([], text)).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/chat/tokenSpeed.logic.ts b/apps/web/src/components/chat/tokenSpeed.logic.ts
+new file mode 100644
+index 00000000000..d6cd670ce5d
+--- /dev/null
++++ b/apps/web/src/components/chat/tokenSpeed.logic.ts
+@@ -0,0 +1,180 @@
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import type {
++  OrchestrationV2ProviderTurnTokenUsage,
++  OrchestrationV2ThreadProjection,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++
++/** Streamed text carries no token count, so it is estimated at the usual four characters each. */
++const CHARS_PER_TOKEN = 4;
++/** Text being written is at the end of the list, give or take tools that run beside it. */
++const NEWEST_ITEMS = 20;
++/** A message can stay open through tools; text that took longer than this was not all writing. */
++const MAX_TEXT_GAP_MS = 5_000;
++const WINDOW_MS = 4_000;
++const MIN_LIVE_MS = 400;
++const MIN_FINAL_MS = 500;
++const MIN_FINAL_TOKENS = 20;
++
++export interface TokenSpeed {
++  readonly tokensPerSecond: number;
++  /** Counted by the provider, not estimated from text. */
++  readonly counted: boolean;
++}
++
++interface Step {
++  readonly tokens: number;
++  readonly ms: number;
++}
++
++/** Keeps the newest steps that together cover the window. */
++function pushStep(steps: readonly Step[], step: Step): readonly Step[] {
++  const next = [...steps, step];
++  let total = next.reduce((sum, { ms }) => sum + ms, 0);
++  while (next.length > 1 && total - next[0]!.ms >= WINDOW_MS) total -= next.shift()!.ms;
++  return next;
++}
++
++function stepsSpeed(steps: readonly Step[]): number | null {
++  const ms = steps.reduce((sum, step) => sum + step.ms, 0);
++  if (ms < MIN_LIVE_MS) return null;
++  return steps.reduce((sum, step) => sum + step.tokens, 0) / (ms / 1_000);
++}
++
++type LiveProjection = Pick<OrchestrationV2ThreadProjection, "providerTurns" | "turnItems">;
++
++/**
++ * Follows a running turn. All times are the server's own, because text reaches the client a
++ * paragraph at a time and a remote server's clock can differ.
++ */
++export function createLiveTokenSpeed() {
++  let turnId: string | null = null;
++  let report: { input: number; output: number; at: number } | null = null;
++  let counted: readonly Step[] = [];
++  let estimated: readonly Step[] = [];
++  let texts = new Map<string, { length: number; at: number }>();
++
++  // Claude reports each request as it starts and again, for the same input, once it is written. The
++  // difference is exact and includes thinking and tool calls. Codex reports a request only after its
++  // tools ran, so a report without its opening says nothing about speed.
++  const observeReport = (usage: OrchestrationV2ProviderTurnTokenUsage) => {
++    if (usage.inputTokens === undefined || usage.outputTokens === undefined) return;
++    const next = {
++      input: usage.inputTokens,
++      output: usage.outputTokens,
++      at: Date.parse(usage.updatedAt),
++    };
++    if (report?.input === next.input) {
++      if (next.output <= report.output) return;
++      counted = pushStep(counted, {
++        tokens: next.output - report.output,
++        ms: next.at - report.at,
++      });
++    }
++    report = next;
++  };
++
++  const observeText = (item: LiveProjection["turnItems"][number]) => {
++    // Thinking is left out: what providers show of it is a summary, far shorter than what was written.
++    if (item.type !== "assistant_message" || !item.startedAt) return;
++    const known = texts.get(item.id) ?? {
++      length: 0,
++      at: DateTime.toEpochMillis(item.startedAt),
++    };
++    const { length } = item.text;
++    if (length <= known.length) return;
++    const at = DateTime.toEpochMillis(item.updatedAt);
++    const ms = at - known.at;
++    if (ms <= MAX_TEXT_GAP_MS)
++      estimated = pushStep(estimated, { tokens: (length - known.length) / CHARS_PER_TOKEN, ms });
++    texts.set(item.id, { length, at });
++  };
++
++  return {
++    observe({ providerTurns, turnItems }: LiveProjection) {
++      const turn = providerTurns.findLast((candidate) => candidate.status === "running");
++      if (!turn) return;
++      if (turn.id !== turnId) {
++        turnId = turn.id;
++        report = null;
++        counted = [];
++        estimated = [];
++        texts = new Map();
++      }
++      if (turn.tokenUsage) observeReport(turn.tokenUsage);
++      for (const item of turnItems.slice(-NEWEST_ITEMS))
++        if (item.providerTurnId === turn.id) observeText(item);
++    },
++    read(): TokenSpeed | null {
++      const exact = stepsSpeed(counted);
++      if (exact !== null) return { tokensPerSecond: exact, counted: true };
++      const guess = stepsSpeed(estimated);
++      return guess === null ? null : { tokensPerSecond: guess, counted: false };
++    },
++  };
++}
++
++type TurnItem = ThreadStructure["turnItems"][number];
++
++const isWriting = (item: TurnItem) =>
++  item.type === "assistant_message" || item.type === "reasoning" || item.type === "proposed_plan";
++/** Rows that mark a moment or the user's side, not time the agent waited on something. */
++const isMarker = (item: TurnItem) =>
++  item.type === "user_message" || item.type === "todo_list" || item.type === "checkpoint";
++
++/** Time in the turn when something ran while the agent wrote nothing. */
++function waitingMs(items: readonly TurnItem[], from: number, to: number): number {
++  const edges = items.flatMap((item) => {
++    if (isMarker(item) || !item.startedAt || !item.completedAt) return [];
++    const start = Math.max(from, DateTime.toEpochMillis(item.startedAt));
++    const end = Math.min(to, DateTime.toEpochMillis(item.completedAt));
++    const writing = isWriting(item);
++    return end > start
++      ? [
++          { at: start, writing, change: 1 },
++          { at: end, writing, change: -1 },
++        ]
++      : [];
++  });
++  edges.sort((left, right) => left.at - right.at);
++  let writers = 0;
++  let others = 0;
++  let waited = 0;
++  let previous = from;
++  for (const edge of edges) {
++    if (others > 0 && writers === 0) waited += edge.at - previous;
++    if (edge.writing) writers += edge.change;
++    else others += edge.change;
++    previous = edge.at;
++  }
++  return waited;
++}
++
++/**
++ * The newest finished turn's speed: the tokens the provider counted over the time the model had the
++ * turn, tools left out. Null when either is unknown.
++ */
++export function finishedTokenSpeed(
++  turns: ThreadStructure["providerTurns"],
++  items: ThreadStructure["turnItems"],
++): number | null {
++  const turn = turns.reduce<(typeof turns)[number] | null>(
++    (newest, candidate) =>
++      candidate.startedAt &&
++      (!newest?.startedAt ||
++        DateTime.toEpochMillis(candidate.startedAt) >= DateTime.toEpochMillis(newest.startedAt))
++        ? candidate
++        : newest,
++    null,
++  );
++  const usage = turn?.turnTokenUsage;
++  if (!turn?.startedAt || !turn.completedAt || usage?.usageStatus !== "complete") return null;
++  if (usage.localCommand || usage.outputTokens < MIN_FINAL_TOKENS) return null;
++  const own = items.filter((item) => item.providerTurnId === turn.id);
++  // The server left some of the turn's tools out, so their time cannot be taken off.
++  if (own.length === 0 || own.some((item) => item.deferredWork !== undefined)) return null;
++  const from = DateTime.toEpochMillis(turn.startedAt);
++  const to = DateTime.toEpochMillis(turn.completedAt);
++  const ms = to - from - waitingMs(own, from, to);
++  return ms < MIN_FINAL_MS ? null : usage.outputTokens / (ms / 1_000);
++}
+diff --git a/scripts/scenarios/token-speed.e2e.ts b/scripts/scenarios/token-speed.e2e.ts
+new file mode 100644
+index 00000000000..2eb84674047
+--- /dev/null
++++ b/scripts/scenarios/token-speed.e2e.ts
+@@ -0,0 +1,56 @@
++/// <reference lib="dom" />
++import { expect } from "e2e";
++
++import { test, WEB } from "./t3.ts";
++
++test(
++  "Each split panel shows how fast its own reply arrives",
++  WEB,
++  async ({ app, browser, screen, t3 }) => {
++    const project = await t3.project("Speed project");
++    const make = (title: string) =>
++      t3.thread({ project, title, messages: [`${title} history`], model: "showcase" });
++    const [first, second] = await Promise.all([make("Fast one"), make("Other one")]);
++    await browser.setViewport({ width: 1440, height: 950 });
++    await t3.open("/settings/labs");
++    await screen.getByRole("button", "I understand", { exact: true }).click();
++    await screen.getByRole("switch", "Split Workspace", { exact: true }).click();
++    await t3.open(first);
++    await screen.getByRole("textbox", "Message Fast one", { exact: true }).waitFor();
++    await browser.evaluate((threadId) => {
++      const row = document.querySelector(`[data-sidebar-row$=":${threadId}"]`)!;
++      const box = row.getBoundingClientRect();
++      row.dispatchEvent(
++        new MouseEvent("contextmenu", {
++          bubbles: true,
++          cancelable: true,
++          button: 2,
++          clientX: box.left + box.width / 2,
++          clientY: box.top + box.height / 2,
++        }),
++      );
++      return null;
++    }, second.threadId);
++    await screen.getByRole("menuitem", "Open to the side", { exact: true }).click();
++    await expect(browser.locator('[role="menu"]')).toHaveCount(0);
++
++    const editor = screen.getByRole("textbox", "Message Other one", { exact: true });
++    await editor.click();
++    await browser.keyboard.type("Show me the speed");
++    await editor.press("Enter");
++    const live = browser.locator('[data-split-active] [data-token-speed="live"]');
++    await expect(live).toContainText(/^~\d+ tok\/s$/);
++    // A working thread keeps its place in its group.
++    await expect(browser.locator("[data-split-link]")).toHaveCount(2);
++    await app.screenshot("token-speed-live");
++    // The number stays after the reply, and the other panel never borrowed it.
++    await expect(screen.getByText("Working for", { exact: false })).toHaveCount(0);
++    await expect(browser.locator("[data-split-active] [data-token-speed]")).toContainText(
++      /^~?\d+ tok\/s$/,
++    );
++    await app.screenshot("token-speed-finished");
++    await expect(
++      browser.locator("[data-split-pane]:not([data-split-active]) [data-token-speed]"),
++    ).toHaveCount(0);
++  },
++);

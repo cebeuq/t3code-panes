@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:21:11 -0800
+Subject: [PATCH 17/17] Show output tokens instead of time on thinking steps
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../components/chat/MessagesTimeline.logic.ts |  12 ++
+ .../components/chat/TimelineWorkGroupRows.tsx |  28 ++++-
+ apps/web/src/components/chat/ToolTime.tsx     | 112 +++++++++++++++++-
+ .../src/components/chat/thoughtTokens.test.ts |  71 +++++++++++
+ apps/web/src/components/chat/thoughtTokens.ts | 111 +++++++++++++++++
+ .../src/components/chat/tokenSpeed.logic.ts   |   2 +-
+ apps/web/src/components/chat/toolTiming.ts    |   6 +-
+ scripts/scenarios/token-speed.e2e.ts          |  12 +-
+ 8 files changed, 340 insertions(+), 14 deletions(-)
+ create mode 100644 apps/web/src/components/chat/thoughtTokens.test.ts
+ create mode 100644 apps/web/src/components/chat/thoughtTokens.ts
+
+diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+index 1985d041efa..89f85b0aff8 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+@@ -658,6 +658,8 @@ type MessagesTimelineRowContent =
+       toolSourceKey?: string;
+       /** How long the group's steps took. */
+       toolDurationMs?: number | undefined;
++      /** Set when the group holds nothing but thinking, which shows tokens instead. */
++      thoughts?: ReadonlyArray<WorkLogEntry>;
+       hasFailure: boolean;
+     }
+   | {
+@@ -2688,6 +2690,11 @@ export function deriveMessagesTimelineRows(
+             ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
+             ...(primarySourceKey ? { toolSourceKey: primarySourceKey } : {}),
+             ...(toolDurationMs === undefined ? {} : { toolDurationMs }),
++            ...(visibleGroupedEntries.every(
++              ({ projectedItem }) => projectedItem?.item.type === "reasoning",
++            )
++              ? { thoughts: visibleGroupedEntries }
++              : {}),
+             hasFailure:
+               latestToolEntry !== undefined &&
+               workEntryDisplayIndicatesToolFailure(latestToolEntry),
+@@ -3474,6 +3481,11 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
+         a.summaryKind === bw.summaryKind &&
+         a.toolSurface === bw.toolSurface &&
+         a.toolDurationMs === bw.toolDurationMs &&
++        a.thoughts?.length === bw.thoughts?.length &&
++        (a.thoughts?.every(
++          ({ projectedItem }, index) => projectedItem === bw.thoughts?.[index]?.projectedItem,
++        ) ??
++          true) &&
+         Equal.equals(a.toolIcon, bw.toolIcon) &&
+         a.hasFailure === bw.hasFailure
+       );
+diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+index 8a368bb61d5..c5607a2a8ab 100644
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -65,7 +65,13 @@ import {
+ import { sliceThoughtPreviewSource, thoughtPreviewMarkdown } from "./TimelineWorkEntryRow.logic";
+ import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
+ import { useMcpServerIcon } from "./McpServerIconsContext";
+-import { RunningToolTime, ToolDuration, ToolTime } from "./ToolTime";
++import {
++  LiveThinkingTokens,
++  RunningToolTime,
++  ThoughtTokens,
++  ToolDuration,
++  ToolTime,
++} from "./ToolTime";
+ 
+ export const WorkGroupSection = memo(function WorkGroupSection({
+   anchorKey,
+@@ -536,7 +542,13 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
+         active={live}
+         shimmer={live}
+       />
+-      {live && row.sinceMs !== null ? <RunningToolTime startedAtMs={row.sinceMs} /> : null}
++      {!live || row.sinceMs === null ? null : providerStartingLabel === null &&
++        !row.label &&
++        !liveAnswerPreview ? (
++        <LiveThinkingTokens startedAtMs={row.sinceMs} />
++      ) : (
++        <RunningToolTime startedAtMs={row.sinceMs} />
++      )}
+     </span>
+   );
+   const { groupId } = row;
+@@ -802,7 +814,13 @@ export function WorkGroupToggleTimelineRow({
+       failed={row.hasFailure}
+       expanded={row.expanded}
+       createdAt={row.createdAt}
+-      durationMs={row.toolDurationMs}
++      time={
++        row.thoughts ? (
++          <ThoughtTokens thoughts={row.thoughts} />
++        ) : row.toolDurationMs === undefined ? null : (
++          <ToolDuration durationMs={row.toolDurationMs} />
++        )
++      }
+       timestampFormat={ctx.timestampFormat}
+       onToggle={() => ctx.onToggleWorkGroup(row.groupId, row.id)}
+     />
+@@ -816,7 +834,7 @@ function WorkGroupHeader(props: {
+   failed?: boolean | undefined;
+   expanded: boolean;
+   createdAt: string;
+-  durationMs?: number | undefined;
++  time: ReactNode;
+   timestampFormat: TimestampFormat;
+   onToggle: () => void;
+ }) {
+@@ -835,7 +853,7 @@ function WorkGroupHeader(props: {
+         />
+       }
+       label={<span className="block truncate">{props.label}</span>}
+-      time={props.durationMs === undefined ? null : <ToolDuration durationMs={props.durationMs} />}
++      time={props.time}
+       trailing={
+         <TimelineRowTimestamp createdAt={props.createdAt} timestampFormat={props.timestampFormat} />
+       }
+diff --git a/apps/web/src/components/chat/ToolTime.tsx b/apps/web/src/components/chat/ToolTime.tsx
+index 705ba5030d7..46da3325288 100644
+--- a/apps/web/src/components/chat/ToolTime.tsx
++++ b/apps/web/src/components/chat/ToolTime.tsx
+@@ -1,16 +1,25 @@
+ import { durationClock, toServerClock } from "@t3tools/client-runtime/clock";
+ import { formatLiveDuration } from "@t3tools/shared/orchestrationTimingCopy";
+-import { useMessages } from "gt-react";
++import { useGT, useMessages } from "gt-react";
+ import { use } from "react";
+ 
++import { useFormattingLocale } from "~/i18n/I18nProvider";
++import { formatContextWindowTokens } from "~/lib/contextWindow";
+ import { tickTextContent } from "~/lib/tickTextContent";
+ import type { WorkLogEntry } from "../../session-logic";
++import { useQuietThreadProjection } from "../../state/entities";
++import {
++  countedThoughtTokens,
++  roundThoughtTokens,
++  timedThoughtTokens,
++  writtenThoughtTokens,
++} from "./thoughtTokens";
+ import { TimelineRowCtx } from "./timelineRowContext";
+ import { formatToolDuration, toolTiming } from "./toolTiming";
+ 
+ const className = "shrink-0 whitespace-nowrap text-muted-foreground text-xs tabular-nums";
+ 
+-/** How long a step has been running, counting up, or how long it took. */
++/** How long a step has been running, counting up, or how long it took. A thought shows its tokens. */
+ export function ToolTime({
+   entry,
+   group,
+@@ -20,6 +29,8 @@ export function ToolTime({
+   group?: ReadonlyArray<WorkLogEntry> | undefined;
+ }) {
+   const timing = toolTiming(entry, group);
++  if (entry.projectedItem?.item.type === "reasoning")
++    return <ThoughtTokens thoughts={[entry]} group={group} />;
+   if (timing === null) return null;
+   return timing.durationMs === null ? (
+     <RunningToolTime startedAtMs={timing.startedAtMs} />
+@@ -55,3 +66,100 @@ export function RunningToolTime({ startedAtMs }: { startedAtMs: number }) {
+     />
+   );
+ }
++
++function useThreadStructure() {
++  const { threadRef, turnItemSource } = use(TimelineRowCtx);
++  // A page with its own item source has no connection to read the thread through.
++  return useQuietThreadProjection(turnItemSource ? null : threadRef)?.projection ?? null;
++}
++
++/** Roughly how many tokens the model wrote while thinking, counting up while it still does. */
++export function ThoughtTokens({
++  thoughts,
++  group,
++}: {
++  thoughts: ReadonlyArray<WorkLogEntry>;
++  group?: ReadonlyArray<WorkLogEntry> | undefined;
++}) {
++  const gt = useGT();
++  const locale = useFormattingLocale();
++  const structure = useThreadStructure();
++  let tokens = 0;
++  let running: { startedAtMs: number; driver: string | undefined } | null = null;
++  for (const thought of thoughts) {
++    const item = thought.projectedItem?.item;
++    if (item?.type !== "reasoning") continue;
++    const turn = structure?.providerTurns.find(({ id }) => id === item.providerTurnId);
++    const counted =
++      turn && structure ? countedThoughtTokens(turn, structure.turnItems)?.get(item.id) : undefined;
++    const driver = item.nativeItemRef?.driver ?? turn?.nativeTurnRef?.driver;
++    const written = counted ?? writtenThoughtTokens(driver, item);
++    if (written !== null) {
++      tokens += written;
++      continue;
++    }
++    const timing = toolTiming(thought, group ?? thoughts);
++    if (timing === null) continue;
++    if (timing.durationMs === null) running = { startedAtMs: timing.startedAtMs, driver };
++    else tokens += timedThoughtTokens(driver, timing.durationMs);
++  }
++  if (running)
++    return (
++      <RunningThoughtTokens
++        startedAtMs={running.startedAtMs}
++        driver={running.driver}
++        before={tokens}
++      />
++    );
++  if (tokens === 0) return null;
++  const count = formatContextWindowTokens(roundThoughtTokens(tokens), locale);
++  return (
++    <span data-thought-tokens="" className={className}>
++      {gt`~${{ count }} tokens`}
++    </span>
++  );
++}
++
++/** For thinking that has no row of its own yet. */
++export function LiveThinkingTokens({ startedAtMs }: { startedAtMs: number }) {
++  const structure = useThreadStructure();
++  return (
++    <RunningThoughtTokens
++      startedAtMs={startedAtMs}
++      driver={structure?.providerTurns.at(-1)?.nativeTurnRef?.driver}
++      before={0}
++    />
++  );
++}
++
++function RunningThoughtTokens({
++  startedAtMs,
++  driver,
++  before,
++}: {
++  startedAtMs: number;
++  driver: string | undefined;
++  before: number;
++}) {
++  const gt = useGT();
++  const locale = useFormattingLocale();
++  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
++  return (
++    <span
++      // A screen reader would otherwise read the row again on every tick.
++      aria-hidden
++      data-thought-tokens="running"
++      ref={tickTextContent(
++        (nowMs) => {
++          const thinkingMs = toServerClock(activeThreadEnvironmentId, nowMs) - startedAtMs;
++          const tokens = before + timedThoughtTokens(driver, thinkingMs);
++          const count = formatContextWindowTokens(roundThoughtTokens(tokens), locale);
++          return gt`~${{ count }} tokens`;
++        },
++        true,
++        durationClock(startedAtMs - toServerClock(activeThreadEnvironmentId, 0)),
++      )}
++      className={className}
++    />
++  );
++}
+diff --git a/apps/web/src/components/chat/thoughtTokens.test.ts b/apps/web/src/components/chat/thoughtTokens.test.ts
+new file mode 100644
+index 00000000000..41934f63e90
+--- /dev/null
++++ b/apps/web/src/components/chat/thoughtTokens.test.ts
+@@ -0,0 +1,71 @@
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import * as DateTime from "effect/DateTime";
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  countedThoughtTokens,
++  roundThoughtTokens,
++  timedThoughtTokens,
++  writtenThoughtTokens,
++} from "./thoughtTokens";
++
++const at = (seconds: number) => DateTime.makeUnsafe(seconds * 1_000);
++const turn = (driver: string, reasoningTokens: number | undefined, end: number | null = 100) =>
++  ({
++    id: "turn",
++    completedAt: end === null ? null : at(end),
++    nativeTurnRef: { driver },
++    turnTokenUsage: { reasoningTokens },
++  }) as unknown as ThreadStructure["providerTurns"][number];
++const item = (id: string, type: string, from: number, to: number | null, text = "") =>
++  ({
++    id,
++    type,
++    providerTurnId: "turn",
++    startedAt: at(from),
++    completedAt: to === null ? null : at(to),
++    text,
++  }) as unknown as ThreadStructure["turnItems"][number];
++
++describe("thought tokens", () => {
++  it("shares a turn's counted thinking by the time each thought took to write", () => {
++    const counts = countedThoughtTokens(turn("claudeAgent", 1_000), [
++      item("short", "reasoning", 0, 2.7),
++      item("tool", "command_execution", 3, 60),
++      item("long", "reasoning", 60, 68.7),
++    ])!;
++    expect(counts.get("short")).toBeCloseTo(200);
++    expect(counts.get("long")).toBeCloseTo(800);
++  });
++
++  it("goes by Gemini's text, whatever ran while the thought stayed open", () => {
++    const counts = countedThoughtTokens(turn("antigravity", 900), [
++      item("one", "reasoning", 0, 50, "x".repeat(400)),
++      item("tool", "command_execution", 1, 49),
++      item("two", "reasoning", 50, 51, "x".repeat(200)),
++    ])!;
++    expect(counts.get("one")).toBeCloseTo(600);
++    expect(counts.get("two")).toBeCloseTo(300);
++    expect(writtenThoughtTokens("antigravity", { text: "x".repeat(400) })).toBeCloseTo(570);
++    // A preview of a longer thought does not say how long it was.
++    expect(
++      writtenThoughtTokens("antigravity", { text: "x".repeat(200), textOmitted: true }),
++    ).toBeNull();
++  });
++
++  it("does not give a thought the total of a turn that hid most of its thinking", () => {
++    const thought = [item("one", "reasoning", 0, 2.7, "Planning")];
++    expect(countedThoughtTokens(turn("codex", 9_000), thought)).toBeNull();
++    expect(countedThoughtTokens(turn("codex", undefined), thought)).toBeNull();
++    expect(countedThoughtTokens(turn("codex", 200, null), thought)).toBeNull();
++    expect(countedThoughtTokens(turn("codex", 9_000), [])).toBeNull();
++    expect(timedThoughtTokens("codex", 2_700)).toBeCloseTo(190);
++  });
++
++  it("never counts down while a thought starts, and rounds to tens", () => {
++    expect(timedThoughtTokens("claudeAgent", 0)).toBe(timedThoughtTokens("claudeAgent", 800));
++    expect(roundThoughtTokens(0.2)).toBe(1);
++    expect(roundThoughtTokens(47.6)).toBe(48);
++    expect(roundThoughtTokens(1_234)).toBe(1_230);
++  });
++});
+diff --git a/apps/web/src/components/chat/thoughtTokens.ts b/apps/web/src/components/chat/thoughtTokens.ts
+new file mode 100644
+index 00000000000..83c02b60bcf
+--- /dev/null
++++ b/apps/web/src/components/chat/thoughtTokens.ts
+@@ -0,0 +1,111 @@
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++
++import { GEMINI_THINKING_RATIO } from "./tokenSpeed.logic";
++import { clip, coveredMs, type Span } from "./toolTiming";
++
++/**
++ * No provider counts the tokens of one thought. Claude's own logs do, and over 8,300 thoughts their
++ * count followed the time: some 0.7 s before the first token, then about 95 a second. Codex shows a
++ * short title for a thought, so its text says nothing either.
++ */
++const TIMED_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent", "codex"]);
++const START_MS = 700;
++const TOKENS_PER_SECOND = 95;
++/** Only used while there is no text to go by. */
++const OTHER_TOKENS_PER_SECOND = 60;
++const MIN_WRITING_MS = 200;
++const CHARS_PER_TOKEN = 4;
++/** The server cuts a finished thought longer than this to a preview. */
++const FULL_TEXT_CHARS = 240;
++/** A total this far over the estimates includes thinking that is not shown. */
++const MAX_SCALE = 2;
++
++type Driver = string | null | undefined;
++
++export function timedThoughtTokens(driver: Driver, thinkingMs: number): number {
++  const rate = driver && TIMED_DRIVERS.has(driver) ? TOKENS_PER_SECOND : OTHER_TOKENS_PER_SECOND;
++  return (Math.max(MIN_WRITING_MS, thinkingMs - START_MS) / 1_000) * rate;
++}
++
++/** Null when only the time says how much was written. */
++export function writtenThoughtTokens(
++  driver: Driver,
++  thought: { readonly text: string; readonly textOmitted?: true },
++): number | null {
++  if (driver && TIMED_DRIVERS.has(driver)) return null;
++  const { length } = thought.text;
++  if (length === 0 || (thought.textOmitted && length <= FULL_TEXT_CHARS)) return null;
++  return (length / CHARS_PER_TOKEN) * (driver === "antigravity" ? GEMINI_THINKING_RATIO : 1);
++}
++
++type Turn = ThreadStructure["providerTurns"][number];
++type Item = ThreadStructure["turnItems"][number];
++
++const NOT_WORK: ReadonlySet<Item["type"]> = new Set(["user_message", "todo_list", "checkpoint"]);
++
++function thinkingMs(thought: Item, items: readonly Item[], turnEnd: number): number {
++  if (!thought.startedAt) return 0;
++  const start = DateTime.toEpochMillis(thought.startedAt);
++  const others = items.flatMap((item): Span[] => {
++    if (item.type === "reasoning" || NOT_WORK.has(item.type) || !item.startedAt) return [];
++    const from = DateTime.toEpochMillis(item.startedAt);
++    return from < start
++      ? []
++      : [{ start: from, end: item.completedAt ? DateTime.toEpochMillis(item.completedAt) : from }];
++  });
++  const end = thought.completedAt
++    ? DateTime.toEpochMillis(thought.completedAt)
++    : Math.min(turnEnd, ...others.map((other) => other.start));
++  const own = { start, end: Math.max(start, end) };
++  return own.end - own.start - coveredMs(clip(others, own));
++}
++
++const countedByTurn = new WeakMap<
++  Turn,
++  { readonly items: readonly Item[]; readonly counts: ReadonlyMap<string, number> | null }
++>();
++
++/**
++ * Each thought's share of the thinking tokens the provider counted for a finished turn, or null when
++ * there is no such total or it covers much more than the thoughts at hand.
++ */
++export function countedThoughtTokens(
++  turn: Turn,
++  items: readonly Item[],
++): ReadonlyMap<string, number> | null {
++  const known = countedByTurn.get(turn);
++  if (known?.items === items) return known.counts;
++  const counts = shareCountedTokens(turn, items);
++  // Every thought of a turn asks for the same answer.
++  countedByTurn.set(turn, { items, counts });
++  return counts;
++}
++
++function shareCountedTokens(
++  turn: Turn,
++  items: readonly Item[],
++): ReadonlyMap<string, number> | null {
++  const total = turn.turnTokenUsage?.reasoningTokens;
++  if (!total || !turn.completedAt) return null;
++  const turnEnd = DateTime.toEpochMillis(turn.completedAt);
++  const own = items.filter((item) => item.providerTurnId === turn.id);
++  const estimates = own.flatMap((item): Array<readonly [string, number]> => {
++    if (item.type !== "reasoning") return [];
++    const driver = turn.nativeTurnRef?.driver;
++    // The structure's type leaves text out because it moves while it streams. This turn is over.
++    const written = writtenThoughtTokens(
++      driver,
++      item as Extract<OrchestrationV2TurnItem, { type: "reasoning" }>,
++    );
++    return [[item.id, written ?? timedThoughtTokens(driver, thinkingMs(item, own, turnEnd))]];
++  });
++  const scale = total / estimates.reduce((sum, [, tokens]) => sum + tokens, 0);
++  if (!(scale <= MAX_SCALE)) return null;
++  return new Map(estimates.map(([id, tokens]) => [id, tokens * scale]));
++}
++
++/** Tens are as fine as an estimate gets, and keep a running number calm. */
++export const roundThoughtTokens = (tokens: number) =>
++  tokens < 100 ? Math.max(1, Math.round(tokens)) : Math.round(tokens / 10) * 10;
+diff --git a/apps/web/src/components/chat/tokenSpeed.logic.ts b/apps/web/src/components/chat/tokenSpeed.logic.ts
+index 096be13fdb0..deb96368667 100644
+--- a/apps/web/src/components/chat/tokenSpeed.logic.ts
++++ b/apps/web/src/components/chat/tokenSpeed.logic.ts
+@@ -12,7 +12,7 @@ const CHARS_PER_TOKEN = 4;
+  * summary of that: over 417 finished turns the counted thinking was 5.7 times the summary's tokens,
+  * half of them between 4.9 and 6.5.
+  */
+-const GEMINI_THINKING_RATIO = 5.7;
++export const GEMINI_THINKING_RATIO = 5.7;
+ /** Its summaries arrive a paragraph at a time, a few seconds apart. */
+ const MAX_THINKING_GAP_MS = 10_000;
+ const THINKING_WINDOW_MS = 10_000;
+diff --git a/apps/web/src/components/chat/toolTiming.ts b/apps/web/src/components/chat/toolTiming.ts
+index 95fc196cf3b..a3ea2231198 100644
+--- a/apps/web/src/components/chat/toolTiming.ts
++++ b/apps/web/src/components/chat/toolTiming.ts
+@@ -57,7 +57,7 @@ export function toolTiming(
+   return { startedAtMs: span.start, durationMs: end - span.start - coveredMs(clip(later, own)) };
+ }
+ 
+-interface Span {
++export interface Span {
+   readonly start: number;
+   /** Infinity while the server has recorded no end. */
+   readonly end: number;
+@@ -74,7 +74,7 @@ function recordedSpan(entry: TimedEntry): Span | null {
+     : null;
+ }
+ 
+-function clip(spans: ReadonlyArray<Span>, to: Span): Span[] {
++export function clip(spans: ReadonlyArray<Span>, to: Span): Span[] {
+   return spans.flatMap((span) => {
+     const start = Math.max(span.start, to.start);
+     const end = Math.min(span.end, to.end);
+@@ -91,7 +91,7 @@ export function toolGroupDurationMs(entries: ReadonlyArray<TimedEntry>): number
+   return spans.length === 0 ? undefined : coveredMs(spans);
+ }
+ 
+-function coveredMs(spans: ReadonlyArray<Span>): number {
++export function coveredMs(spans: ReadonlyArray<Span>): number {
+   let total = 0;
+   let countedUntil = -Infinity;
+   for (const { start, end } of spans.toSorted((a, b) => a.start - b.start)) {
+diff --git a/scripts/scenarios/token-speed.e2e.ts b/scripts/scenarios/token-speed.e2e.ts
+index 2a13e37c1a7..dcd9cf97ca4 100644
+--- a/scripts/scenarios/token-speed.e2e.ts
++++ b/scripts/scenarios/token-speed.e2e.ts
+@@ -57,10 +57,12 @@ test(
+       const seen = new Set<string>();
+       new MutationObserver(() => {
+         for (const time of document.querySelectorAll<HTMLElement>(
+-          "[data-split-active] [data-tool-time]",
++          "[data-split-active] :is([data-tool-time], [data-thought-tokens])",
+         ))
+           if (/\d/.test(time.textContent))
+-            seen.add(`${time.previousElementSibling?.textContent} ${time.dataset.toolTime}`);
++            seen.add(
++              `${time.previousElementSibling?.textContent} ${time.dataset.toolTime ?? time.textContent.replace(/[\d.]+k?/, "N")}`,
++            );
+         document.body.dataset.timedSteps = [...seen].join("\n");
+       }).observe(document.querySelector("[data-split-active]")!, {
+         subtree: true,
+@@ -82,7 +84,7 @@ test(
+     // A working thread keeps its place in its group.
+     await expect(browser.locator("[data-split-link]")).toHaveCount(2);
+     await app.screenshot("token-speed-live");
+-    await expect(browser.locator("body")).toHaveAttribute("data-timed-steps", /Thinking running/);
++    await expect(browser.locator("body")).toHaveAttribute("data-timed-steps", /Thinking ~N tokens/);
+     // The number stays after the reply, and the other panel never borrowed it.
+     await expect(screen.getByText("Working for", { exact: false })).toHaveCount(0);
+     await expect(browser.locator("[data-split-active] [data-token-speed]")).toContainText(
+@@ -122,6 +124,10 @@ test(
+     await expect(
+       browser.locator('[data-split-active] [data-tool-time="finished"]').first(),
+     ).toContainText(/^<?\d+(\.\d)?s$/);
++    // Thinking says how much was written, not how long it took.
++    await expect(
++      browser.locator("[data-split-active] [data-thought-tokens]").first(),
++    ).toContainText(/^~[\d.]+k? tokens$/);
+     await app.screenshot("tool-times-finished");
+     await expect(
+       browser.locator("[data-split-pane]:not([data-split-active]) [data-token-speed]"),
