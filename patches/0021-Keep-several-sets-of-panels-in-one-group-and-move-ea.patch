@@ -1,0 +1,1470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:07:34 -0800
+Subject: [PATCH 21/21] Keep several sets of panels in one group, and move each
+ set as one
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.drag.ts       |  81 +++-
+ apps/web/src/components/Sidebar.logic.ts      |   2 +
+ apps/web/src/components/Sidebar.tsx           |  62 +++-
+ .../src/components/chat/SplitWorkspace.tsx    |  10 +
+ .../components/sidebar/SidebarThreadRow.tsx   |  55 ++-
+ .../src/components/sidebar/splitLinks.test.ts |  60 ++-
+ apps/web/src/components/sidebar/splitLinks.ts |  71 +++-
+ apps/web/src/splitWorkspace.test.ts           |  74 ++++
+ apps/web/src/splitWorkspace.ts                | 348 +++++++++++++-----
+ scripts/scenarios/split-groups.e2e.ts         | 126 +++++++
+ 10 files changed, 724 insertions(+), 165 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.drag.ts b/apps/web/src/components/Sidebar.drag.ts
+index ff84bd7fa3a..08408fba5ae 100644
+--- a/apps/web/src/components/Sidebar.drag.ts
++++ b/apps/web/src/components/Sidebar.drag.ts
+@@ -8,6 +8,7 @@ import {
+   type SidebarListMarker,
+   type SidebarSection,
+ } from "./Sidebar.logic";
++import { moveSplitBlock } from "./sidebar/splitLinks";
+ 
+ const stationary = { x: 0, y: 0, scaleX: 1, scaleY: 1 };
+ const hidden = { ...stationary, scaleY: 0 };
+@@ -71,6 +72,49 @@ function groupDragOver(
+   return crossed.findLast(valid) ?? heading.key;
+ }
+ 
++type SplitRow = Extract<Row, { kind: "thread" }>;
++const splitBox = (items: readonly SidebarListItem[], split: string) =>
++  items.filter((item): item is SplitRow => item.kind === "thread" && item.split === split);
++
++/**
++ * The row a drag inside its split group's box is over, or null once the pointer is well outside.
++ * As for a heading, the leading edge of the rows that move together picks the slot.
++ */
++function splitDragOver(
++  items: readonly SidebarListItem[],
++  source: SplitRow & { split: string },
++  { droppableRects: rects, collisionRect, pointerCoordinates }: Parameters<CollisionDetection>[0],
++) {
++  const home = rects.get(source.key);
++  const box = splitBox(items, source.split).flatMap((row) => {
++    const rect = rects.get(row.key);
++    return rect ? [{ ...row, rect }] : [];
++  });
++  const first = box[0];
++  const last = box.at(-1);
++  if (!home || !first || !last || !pointerCoordinates) return null;
++  const slack = home.height / 2;
++  if (
++    pointerCoordinates.y < first.rect.top - slack ||
++    pointerCoordinates.y > last.rect.bottom + slack
++  )
++    return null;
++  const blocks: { block: string | undefined; key: string; top: number; bottom: number }[] = [];
++  for (const { block, key, rect } of box) {
++    const current = blocks.at(-1);
++    if (current && current.block === block) current.bottom = rect.bottom;
++    else blocks.push({ block, key, top: rect.top, bottom: rect.bottom });
++  }
++  const from = blocks.findIndex(({ block }) => block === source.block);
++  const own = blocks[from]!;
++  const moved = collisionRect.top - home.top;
++  const middle = (index: number) => (blocks[index]!.top + blocks[index]!.bottom) / 2;
++  let at = from;
++  if (moved < 0) while (at > 0 && middle(at - 1) > own.top + moved) at -= 1;
++  else while (at < blocks.length - 1 && middle(at + 1) < own.bottom + moved) at += 1;
++  return at === from ? source.key : blocks[at]!.key;
++}
++
+ export function restrictBelowSidebarLabel(
+   { transform, containerNodeRect, draggingNodeRect }: Parameters<Modifier>[0],
+   offset: number,
+@@ -137,6 +181,11 @@ export function createSidebarCollisionDetection(
+     };
+     if (items && source?.kind === "group")
+       return [{ id: groupDragOver(items, source, args, valid) }];
++    if (pointer && options.claimed?.(pointer)) return [{ id: active.id }];
++    if (items && source?.kind === "thread" && source.split !== undefined) {
++      const over = splitDragOver(items, { ...source, split: source.split }, args);
++      if (over !== null) return [{ id: over }];
++    }
+     if (items && pointer && boundary && source && divider >= 0) {
+       section ??= source.section === "pinned" ? "pinned" : "active";
+       // Scroll moves the pointer through the list too. Opening a gap moves only the label.
+@@ -172,7 +221,6 @@ export function createSidebarCollisionDetection(
+         }
+       }
+     }
+-    if (pointer && options.claimed?.(pointer)) return [{ id: active.id }];
+     nearest ??= closestCenter(args)[0]?.id;
+     if (nearest === undefined) return [];
+     if (nearest === active.id) return [{ id: nearest }];
+@@ -180,15 +228,15 @@ export function createSidebarCollisionDetection(
+   };
+ }
+ 
+-/** The rows of a split group's box, when a drag over `overIndex` sorts inside it. */
++/** The first row of a split group's box and its sorted rows, when a drag sorts inside it. */
+ function splitBoxOfDrag(items: readonly SidebarListItem[], activeIndex: number, overIndex: number) {
+-  const splitAt = (index: number) => {
+-    const item = items[index];
+-    return item?.kind === "thread" ? item.split : undefined;
+-  };
+-  const split = splitAt(activeIndex);
+-  if (split === undefined || overIndex === activeIndex || splitAt(overIndex) !== split) return null;
+-  return [...items.keys()].filter((index) => splitAt(index) === split);
++  const active = items[activeIndex];
++  const over = items[overIndex];
++  if (active?.kind !== "thread" || over?.kind !== "thread" || active.split === undefined)
++    return null;
++  const box = splitBox(items, active.split);
++  const sorted = moveSplitBlock<SplitRow>(box, (row) => row.block, active, over);
++  return sorted && { first: items.indexOf(box[0]!), sorted: sorted.map((r) => items.indexOf(r)) };
+ }
+ 
+ /** A split group's header line in px at the 16px default. */
+@@ -212,16 +260,17 @@ export function createSidebarSortingStrategy(input: {
+   let transforms: ReturnType<SortingStrategy>[] = [];
+ 
+   // Only the box's own rows move, below its header, whichever row holds that.
+-  function projectSplitBox(layout: Layout, box: readonly number[]) {
+-    const { rects, activeIndex, overIndex } = layout;
++  function projectSplitBox(
++    layout: Layout,
++    { first, sorted }: NonNullable<ReturnType<typeof splitBoxOfDrag>>,
++  ) {
++    const { rects, activeIndex } = layout;
+     const result = [...project({ ...layout, overIndex: activeIndex })];
+     const shelf = rects[items.findIndex(isShelfHeader)];
+     const header = SPLIT_HEADER_HEIGHT * (shelf?.height ? shelf.height / 32 : 1);
+-    const inset = (index: number) => (index === box[0] ? header : 0);
+-    let top = (rects[box[0]!]?.top ?? 0) + header;
+-    const order = box.filter((index) => index !== activeIndex);
+-    order.splice(box.indexOf(overIndex), 0, activeIndex);
+-    for (const index of order) {
++    const inset = (index: number) => (index === first ? header : 0);
++    let top = (rects[first]?.top ?? 0) + header;
++    for (const index of sorted) {
+       const rect = rects[index];
+       if (!rect) continue;
+       if (index !== activeIndex) result[index] = offsetBy(top - rect.top - inset(index));
+diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
+index 50dbab31c48..86df406bc6c 100644
+--- a/apps/web/src/components/Sidebar.logic.ts
++++ b/apps/web/src/components/Sidebar.logic.ts
+@@ -234,6 +234,8 @@ export type SidebarListItem =
+       readonly group?: string;
+       /** The open split group whose box this row is in. The box's first row holds its header. */
+       readonly split?: string;
++      /** The rows of a split group with the same block move as one. */
++      readonly block?: string;
+       /** A member of a collapsed group. It keeps its place in the order and draws no row. */
+       readonly hidden?: true;
+     }
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index b16e8e48ff6..18161b71ea2 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -155,6 +155,7 @@ import {
+   SPLIT_OPEN_EVENT,
+   SPLIT_WORKSPACE_QUERY,
+   joinSavedSplitGroup,
++  moveSavedSplitSet,
+   saveSplitOrder,
+   startSplitDraftDrag,
+   type SplitLink,
+@@ -165,7 +166,7 @@ import {
+ } from "../splitWorkspace";
+ import {
+   markSplitRows,
+-  moveInSplitBox,
++  sortSplitBox,
+   readSplitLinks,
+   sectionSplitLinks,
+   splitRowAt,
+@@ -2146,21 +2147,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   });
+   const planSplitSort = useStableCallback((activeKey: string, overId: string) => {
+     const groupId = splitSortedBy(activeKey, overId);
+-    const keys = moveInSplitBox(splitHeaderOf(activeKey)?.box ?? [], activeKey, overId);
++    const keys = sortSplitBox(splitRowLinkByKey, activeKey, overId);
+     return groupId !== undefined && keys ? { groupId, keys } : null;
+   });
++  const splitBlockOf = useStableCallback((key: string): readonly string[] =>
++    isInCollapsedSplit(key) ? [key] : (splitHeaderOf(key)?.block ?? [key]),
++  );
+   const splitGroupOf = useStableCallback((key: string) => splitRowLinkByKey.get(key)?.groupId);
+   const joinSplitGroupByDrop = useStableCallback((key: string, row: string, groupId: string) => {
+-    const thread = threadByKey.get(key);
+-    if (!thread) return;
+-    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
++    const block = splitRowLinkByKey.get(key)?.block ?? [key];
++    const threads = block.flatMap((member) => threadByKey.get(member) ?? []);
++    const dragged = threadByKey.get(key);
++    if (!dragged) return;
+     const from = sectionByThreadKey.get(key);
+-    joinSavedSplitGroup(groupId, threadRef);
+-    if (from === "settled") attemptUnsettle(threadRef);
+-    else if (from === "snoozed") attemptUnsnooze(threadRef);
+-    // A pinned thread would take the whole group to Pinned.
+-    if (thread.pinnedAt != null && sectionByThreadKey.get(row) === "active")
+-      attemptUnpinDropped(threadRef);
++    if (block.length > 1) moveSavedSplitSet(groupId, key);
++    else joinSavedSplitGroup(groupId, scopeThreadRef(dragged.environmentId, dragged.id));
++    for (const thread of threads) {
++      const threadRef = scopeThreadRef(thread.environmentId, thread.id);
++      if (from === "settled") attemptUnsettle(threadRef);
++      else if (from === "snoozed") attemptUnsnooze(threadRef);
++      // A pinned thread would take the whole group to Pinned.
++      if (thread.pinnedAt != null && sectionByThreadKey.get(row) === "active")
++        attemptUnpinDropped(threadRef);
++    }
+   });
+   const attachTreeRef = (node: HTMLUListElement) => {
+     const detachMotion = attachListMotionRef(node);
+@@ -2543,12 +2552,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     } else {
+       dragLabelOffsetRef.current = 0;
+     }
+-    const heading = draggedGroup
+-      ? list?.querySelector(`[data-sidebar-row="${CSS.escape(activeKey)}"]`)?.closest("li")
+-      : null;
++    const block = splitBlockOf(activeKey);
++    const heading =
++      draggedGroup || block.length > 1
++        ? list?.querySelector(`[data-sidebar-row="${CSS.escape(activeKey)}"]`)?.closest("li")
++        : null;
+     let carried = null;
+     if (heading && viewport) {
+-      const members = new Set(groupOutlines.get(activeKey)!.members.map(threadShellKey));
++      const members = new Set(
++        draggedGroup ? groupOutlines.get(activeKey)!.members.map(threadShellKey) : block,
++      );
+       let last: Element = heading;
+       for (
+         let row = heading.nextElementSibling;
+@@ -2559,7 +2572,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       }
+       carried = {
+         height: last.getBoundingClientRect().bottom - heading.getBoundingClientRect().bottom,
+-        contentHeight: viewport.scrollHeight,
++        // A thread drag also adds the section labels.
++        contentHeight: viewport.scrollHeight + (draggedGroup ? 0 : 2 * labelHeight),
+       };
+     }
+     dragCarriedRef.current = carried;
+@@ -2643,7 +2657,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           const header = splitHeaderOf(key);
+           if (!header) return [{ kind: "thread", key, section }];
+           if (!isInCollapsedSplit(key))
+-            return [{ kind: "thread", key, section, split: header.groupId }];
++            return [
++              { kind: "thread", key, section, split: header.groupId, block: header.block[0]! },
++            ];
+           const hidden = header.position !== "first";
+           return [{ kind: "thread", key, section, ...(hidden ? { hidden: true as const } : {}) }];
+         }
+@@ -4304,6 +4320,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                       dragState === null || isContextDrag
+                         ? undefined
+                         : groupOutlines.get(dragState.activeKey);
++                    const draggedBlock =
++                      dragState === null || isContextDrag || isInCollapsedSplit(dragState.activeKey)
++                        ? undefined
++                        : splitHeaderOf(dragState.activeKey)?.block;
+                     const renderThreadRow = (
+                       thread: EnvironmentThreadShell,
+                       section: SidebarSection,
+@@ -4341,7 +4361,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           lastInGroup={
+                             outline?.collapsed === true || outline?.members.at(-1) === thread
+                           }
+-                          followsGroupDrag={outline !== undefined && outline === draggedOutline}
++                          followsGroupDrag={
++                            outline !== undefined
++                              ? outline === draggedOutline
++                              : draggedBlock !== undefined &&
++                                threadKey !== dragState?.activeKey &&
++                                splitHeader?.block === draggedBlock
++                          }
+                           dragInGroup={
+                             dragState?.activeKey === threadKey && !isContextDrag
+                               ? dragState.targetSection !== "settled" &&
+diff --git a/apps/web/src/components/chat/SplitWorkspace.tsx b/apps/web/src/components/chat/SplitWorkspace.tsx
+index cb6b83a0108..ce618721eaf 100644
+--- a/apps/web/src/components/chat/SplitWorkspace.tsx
++++ b/apps/web/src/components/chat/SplitWorkspace.tsx
+@@ -42,9 +42,11 @@ import {
+   SPLIT_DETACH_EVENT,
+   SPLIT_JOIN_EVENT,
+   type SplitJoin,
++  followSplitGroups,
+   followSplitJoin,
+   SPLIT_DROP_ATTRIBUTE,
+   SPLIT_DROP_EVENT,
++  SPLIT_GROUPS_EVENT,
+   SPLIT_JUMP_EVENT,
+   SPLIT_NEW_THREAD_EVENT,
+   SPLIT_OPEN_EVENT,
+@@ -392,6 +394,11 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     const next = followSplitJoin(current, group, joined, resolveTarget);
+     if (next !== current) updateLayout(next);
+   });
++  const followGroups = useStableCallback((event: Event) => {
++    const groups = (event as CustomEvent<readonly SplitLayout[]>).detail;
++    const next = followSplitGroups(latest.current, groups);
++    if (next !== latest.current) updateLayout(next);
++  });
+   const maximize = useStableCallback((id: string) => {
+     activate(id);
+     setMaximized((current) => (current === id ? null : id));
+@@ -532,6 +539,7 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     window.addEventListener(SPLIT_JUMP_EVENT, jump);
+     window.addEventListener(SPLIT_DETACH_EVENT, detach);
+     window.addEventListener(SPLIT_JOIN_EVENT, followJoin);
++    window.addEventListener(SPLIT_GROUPS_EVENT, followGroups);
+     window.addEventListener("keydown", focusNeighbor, true);
+     window.addEventListener(SPLIT_NEW_THREAD_EVENT, requestNewThread);
+     window.addEventListener("dragend", nativeEnd);
+@@ -544,6 +552,7 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+       window.removeEventListener(SPLIT_JUMP_EVENT, jump);
+       window.removeEventListener(SPLIT_DETACH_EVENT, detach);
+       window.removeEventListener(SPLIT_JOIN_EVENT, followJoin);
++      window.removeEventListener(SPLIT_GROUPS_EVENT, followGroups);
+       window.removeEventListener("keydown", focusNeighbor, true);
+       window.removeEventListener(SPLIT_NEW_THREAD_EVENT, requestNewThread);
+       window.removeEventListener("dragend", nativeEnd);
+@@ -555,6 +564,7 @@ export const SplitWorkspace = memo(function SplitWorkspace({
+     detach,
+     externalDrop,
+     focusNeighbor,
++    followGroups,
+     followJoin,
+     jump,
+     nativeEnd,
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 5cb59f0dc29..af0a455177b 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -74,6 +74,7 @@ import {
+   type MouseEvent as ReactMouseEvent,
+   type PointerEvent as ReactPointerEvent,
+   type ReactNode,
++  useLayoutEffect,
+ } from "react";
+ import { msg, T, useGT, useMessages, Var, plural, part, n } from "gt-react";
+ 
+@@ -643,7 +644,7 @@ export function SortableThreadRow(
+     rowProps.thread.environmentId,
+     AuthOrchestrationOperateScope,
+   );
+-  const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
++  const { listeners, node, setNodeRef, transform, transition, isDragging } = useSortable({
+     id: sortableId,
+     disabled:
+       sortableDisabled || !canOperateThread
+@@ -662,6 +663,18 @@ export function SortableThreadRow(
+     transition: contextDrag && isDragging ? "transform 150ms ease-out" : transition,
+     isDragging: isDragging && !contextDrag,
+   };
++  const carried = bag.isDragging && rowProps.panelPosition ? (transform?.y ?? 0) : null;
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the dragged row's offset to the rows side by side with it, so they move in the same frame
++  useLayoutEffect(() => {
++    if (carried === null) return;
++    const rows = [
++      ...(node.current?.parentElement?.querySelectorAll<HTMLElement>("[data-follows-drag]") ?? []),
++    ];
++    for (const row of rows) row.style.setProperty(SIDEBAR_GROUP_DRAG_OFFSET, `${carried}px`);
++    return () => {
++      for (const row of rows) row.style.removeProperty(SIDEBAR_GROUP_DRAG_OFFSET);
++    };
++  }, [carried, node]);
+   // Quiet shells skip opens increments and running streaming-tick count/preview churn.
+   const liveThread = useQuietThreadShell(
+     scopeThreadRef(rowProps.thread.environmentId, rowProps.thread.id),
+@@ -1324,8 +1337,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+   };
+ 
+   // A row being dragged leaves the box until it lands.
+-  const dragging = props.sortable?.isDragging === true;
+-  const panelPosition = dragging ? undefined : props.panelPosition;
++  const dragging =
++    props.sortable?.isDragging === true || (variant === "card" && props.followsGroupDrag === true);
++  const { panelPosition } = props;
++  const endsSet =
++    (panelPosition === "last" || panelPosition === "only") &&
++    (props.splitPosition === "first" || props.splitPosition === "middle");
+   const panelSketch =
+     props.panelColor && props.panelCells && props.panelCell !== undefined && !dragging ? (
+       <SplitSketch
+@@ -1354,7 +1371,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
+     isFileDragOver && "ring-1 ring-inset ring-primary/70",
+     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
+-    props.sortable?.isDragging &&
++    dragging &&
+       "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active text-sidebar-foreground opacity-100 shadow-lg",
+   );
+   const sortable = props.sortable;
+@@ -2212,9 +2229,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       // that have not rendered yet, so a hint off by a pixel lands it a pixel short per row above.
+       className={cn(
+         "list-none py-0.5",
++        endsSet && "pb-2",
+         // The header leaves the row's own bounds while it stays behind.
+         !props.splitSorting && "[content-visibility:auto]",
+-        sortable?.isDragging && "relative z-20",
++        dragging && "relative z-20",
++        dragging && panelPosition && "border-x border-transparent px-0.5",
+         props.dragInGroup && "ps-5",
+         splitPosition &&
+           cn(
+@@ -2229,6 +2248,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           ),
+       )}
+       data-split-link={splitPosition}
++      data-follows-drag={props.followsGroupDrag ? "" : undefined}
+       style={{
+         ...sortableRootProps.style,
+         containIntrinsicSize: `auto ${
+@@ -2245,17 +2265,23 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           boxed={splitPosition === undefined}
+           shown={props.splitShown}
+           style={
+-            props.splitSorting && sortable?.transform
+-              ? {
+-                  transform: `translate3d(0, ${-sortable.transform.y}px, 0)`,
+-                  transition: sortable.transition,
+-                }
+-              : undefined
++            !props.splitSorting
++              ? undefined
++              : props.followsGroupDrag
++                ? {
++                    transform: `translate3d(0, calc(-1 * var(${SIDEBAR_GROUP_DRAG_OFFSET}, 0px)), 0)`,
++                  }
++                : sortable?.transform
++                  ? {
++                      transform: `translate3d(0, ${-sortable.transform.y}px, 0)`,
++                      transition: sortable.transition,
++                    }
++                  : undefined
+           }
+           onToggle={props.onSplitToggle}
+         />
+       ) : null}
+-      {splitPosition && panelPosition ? (
++      {panelPosition ? (
+         <>
+           <span
+             aria-hidden
+@@ -2266,15 +2292,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+                 ? "rounded-t-md border-t"
+                 : "border-t border-t-sidebar-foreground/12",
+               panelPosition === "last" || panelPosition === "only"
+-                ? "bottom-0.5 rounded-b-md border-b"
++                ? cn("rounded-b-md border-b", endsSet ? "bottom-2" : "bottom-0.5")
+                 : "bottom-0",
+             )}
+           />
+           <span
+             aria-hidden
+             className={cn(
+-              "pointer-events-none absolute bottom-2 start-1.25 z-20 w-0.75 rounded-full bg-(--split-color)",
++              "pointer-events-none absolute start-1.25 z-20 w-0.75 rounded-full bg-(--split-color)",
+               props.splitHeaderGroupId ? "top-9" : "top-2",
++              endsSet ? "bottom-3.5" : "bottom-2",
+             )}
+             style={{ "--split-color": props.panelColor } as CSSProperties}
+           />
+diff --git a/apps/web/src/components/sidebar/splitLinks.test.ts b/apps/web/src/components/sidebar/splitLinks.test.ts
+index d83110701de..3dec89f89e0 100644
+--- a/apps/web/src/components/sidebar/splitLinks.test.ts
++++ b/apps/web/src/components/sidebar/splitLinks.test.ts
+@@ -4,8 +4,8 @@ import type { SplitLink } from "../../splitWorkspace";
+ import { splitColorCss } from "../../splitColors";
+ import {
+   clusterSplitLinks,
+-  moveInSplitBox,
+   readSplitLinks,
++  sortSplitBox,
+   splitPanels,
+   sectionSplitLinks,
+   splitRowLinks,
+@@ -14,8 +14,16 @@ import {
+ const link = (groupId: string, keys: readonly string[], shown = false, cells = 0): SplitLink => ({
+   groupId,
+   shown,
+-  cells: Array.from({ length: cells }, (_, index) => [index / cells, 0, 1 / cells, 1] as const),
+-  members: keys.map((key, color) => ({ key, color, cell: color < cells ? color : null })),
++  sets:
++    cells === 0
++      ? []
++      : [Array.from({ length: cells }, (_, index) => [index / cells, 0, 1 / cells, 1] as const)],
++  members: keys.map((key, color) => ({
++    key,
++    color,
++    set: color < cells ? 0 : null,
++    cell: color < cells ? color : null,
++  })),
+ });
+ 
+ describe("split links", () => {
+@@ -31,22 +39,38 @@ describe("split links", () => {
+     ]);
+   });
+ 
+-  it("keeps the order a group was sorted in, and lists threads that joined later last", () => {
+-    const sorted = {
+-      ...link("one", ["a", "b", "c", "d"], false, 2),
+-      order: ["c", "gone", "a", "d"],
+-    };
+-    const [read] = readSplitLinks(JSON.stringify([sorted]));
+-    expect(read!.members.map(({ key, cell }) => [key, cell])).toEqual([
+-      ["c", null],
+-      ["a", 0],
+-      ["d", null],
+-      ["b", 1],
++  it("lists panels side by side together, and sorts them as one", () => {
++    const one = link("one", ["a", "b", "c", "d", "e"], false, 2);
++    const members = one.members.map((member) =>
++      member.key === "d" || member.key === "e"
++        ? { ...member, set: 1, cell: member.key === "d" ? 1 : 0 }
++        : member,
++    );
++    const saved = { ...one, sets: [...one.sets, []], members, order: ["e", "gone", "b", "c"] };
++    const [read] = readSplitLinks(JSON.stringify([saved]));
++    const keys = read!.members.map(({ key }) => key);
++    expect(keys).toEqual(["d", "e", "a", "b", "c"]);
++
++    const rows = splitRowLinks([keys], [read!]);
++    expect([...rows.values()].map(({ block }) => block.join(""))).toEqual([
++      "de",
++      "de",
++      "ab",
++      "ab",
++      "c",
++    ]);
++    expect([...rows.values()].map(({ panelPosition }) => panelPosition)).toEqual([
++      "first",
++      "last",
++      "first",
++      "last",
++      undefined,
+     ]);
+-    expect(moveInSplitBox(["a", "b", "c"], "a", "c")).toEqual(["b", "c", "a"]);
+-    expect(moveInSplitBox(["a", "b", "c"], "c", "a")).toEqual(["c", "a", "b"]);
+-    expect(moveInSplitBox(["a", "b"], "a", "a")).toBeNull();
+-    expect(moveInSplitBox(["a", "b"], "a", "x")).toBeNull();
++    expect(sortSplitBox(rows, "e", "a")).toEqual(["a", "b", "d", "e", "c"]);
++    expect(sortSplitBox(rows, "c", "e")).toEqual(["c", "d", "e", "a", "b"]);
++    expect(sortSplitBox(rows, "a", "c")).toEqual(["d", "e", "c", "a", "b"]);
++    expect(sortSplitBox(rows, "a", "b")).toBeNull();
++    expect(sortSplitBox(rows, "a", "x")).toBeNull();
+   });
+ 
+   it("lists a whole group under Pinned when one of its threads is pinned", () => {
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index ace96689644..1488d80eb7a 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -9,9 +9,11 @@ export interface SplitRowLink {
+   readonly groupId: string;
+   /** Every row of this box, from its first. */
+   readonly box: readonly string[];
++  /** The rows that move as one with this row: those whose panels are side by side, or it alone. */
++  readonly block: readonly string[];
+   readonly color: string;
+   readonly position: SplitRowPosition;
+-  /** The row's place among the box's threads that have a panel. */
++  /** The row's place among the threads whose panels are side by side. */
+   readonly panelPosition: SplitRowPosition | undefined;
+   readonly shown: boolean;
+ }
+@@ -28,24 +30,49 @@ export function readSplitLinks(snapshot: string): readonly SplitLink[] {
+   return (JSON.parse(snapshot) as SplitLink[]).map((link) => {
+     const places = new Map(link.order?.map((key, index) => [listedKey(key), index]));
+     const placeOf = ({ key }: { key: string }) => places.get(key) ?? places.size;
++    const members = link.members.map((member) => ({ ...member, key: listedKey(member.key) }));
++    const placed = new Set<number>();
+     return {
+       ...link,
+-      members: link.members
+-        .map((member) => ({ ...member, key: listedKey(member.key) }))
+-        .toSorted((a, b) => placeOf(a) - placeOf(b)),
++      // Threads side by side list together at the place of their first, in the order of their panels.
++      members: members
++        .toSorted((a, b) => placeOf(a) - placeOf(b))
++        .flatMap((member) => {
++          if (member.set === null) return [member];
++          if (placed.has(member.set)) return [];
++          placed.add(member.set);
++          return members.filter(({ set }) => set === member.set);
++        }),
+     };
+   });
+ }
+ 
+-/** The box's threads after `key` takes the place of `over`. Null when that changes nothing. */
+-export function moveInSplitBox(
+-  box: readonly string[],
++/** The rows after the active row's block takes the place of the block of `over`. */
++export function moveSplitBlock<T>(
++  rows: readonly T[],
++  blockOf: (row: T) => unknown,
++  active: T,
++  over: T,
++): readonly T[] | null {
++  const block = blockOf(active);
++  const target = blockOf(over);
++  if (block === target || !rows.includes(active) || !rows.includes(over)) return null;
++  const rest = rows.filter((row) => blockOf(row) !== block);
++  const at =
++    rows.indexOf(over) > rows.indexOf(active)
++      ? rest.findLastIndex((row) => blockOf(row) === target) + 1
++      : rest.findIndex((row) => blockOf(row) === target);
++  return rest.toSpliced(at, 0, ...rows.filter((row) => blockOf(row) === block));
++}
++
++/** The keys of a box once a drag of `key` ends over `over`. Null when that changes nothing. */
++export function sortSplitBox(
++  rows: ReadonlyMap<string, SplitRowLink>,
+   key: string,
+   over: string,
+ ): readonly string[] | null {
+-  const from = box.indexOf(key);
+-  const to = box.indexOf(over);
+-  return from < 0 || to < 0 || from === to ? null : box.toSpliced(from, 1).toSpliced(to, 0, key);
++  const box = rows.get(key)?.box;
++  return box ? moveSplitBlock(box, (row) => rows.get(row)?.block, key, over) : null;
+ }
+ 
+ /** Moves each group's threads up to its first one in the list, in the group's order. */
+@@ -97,18 +124,23 @@ export function sectionSplitLinks<T>(
+ export interface SplitPanel {
+   readonly color: string;
+   readonly cell: number;
+-  /** The group's cells as JSON, which keeps a row's props equal between renders. */
++  /** The cells of its set as JSON, which keeps a row's props equal between renders. */
+   readonly cells: string;
+ }
+ 
+ /** Each thread that has a panel beside others in its group, whether the group is on screen or not. */
+ export function splitPanels(links: readonly SplitLink[]): ReadonlyMap<string, SplitPanel> {
+   return new Map(
+-    links.flatMap(({ cells, members }) =>
+-      members.flatMap(({ key, color, cell }) =>
+-        cell === null
++    links.flatMap(({ sets, members }) =>
++      members.flatMap(({ key, color, set, cell }) =>
++        set === null || cell === null
+           ? []
+-          : [[key, { color: splitColorCss(color), cell, cells: JSON.stringify(cells) }] as const],
++          : [
++              [
++                key,
++                { color: splitColorCss(color), cell, cells: JSON.stringify(sets[set]) },
++              ] as const,
++            ],
+       ),
+     ),
+   );
+@@ -129,6 +161,7 @@ export function splitRowLinks(
+   if (links.length === 0) return rows;
+   for (const keys of sections) {
+     let box: string[] = [];
++    let block: string[] = [];
+     for (const [index, key] of keys.entries()) {
+       const own = key === null ? undefined : linkByKey.get(key);
+       if (key === null || !own) continue;
+@@ -136,17 +169,21 @@ export function splitRowLinks(
+         other != null && linkByKey.get(other)?.link === own.link;
+       const above = joins(keys[index - 1]);
+       const below = joins(keys[index + 1]);
++      const { set } = own.member;
+       const joinsPanel = (other: string | null | undefined) =>
+-        joins(other) && linkByKey.get(other!)?.member.cell !== null;
++        set !== null && joins(other) && linkByKey.get(other!)?.member.set === set;
+       if (!above) box = [];
++      if (!joinsPanel(keys[index - 1])) block = [];
+       box.push(key);
++      block.push(key);
+       rows.set(key, {
+         groupId: own.link.groupId,
+         box,
++        block,
+         color: splitColorCss(own.member.color),
+         position: rowPosition(above, below),
+         panelPosition:
+-          own.member.cell === null
++          set === null
+             ? undefined
+             : rowPosition(joinsPanel(keys[index - 1]), joinsPanel(keys[index + 1])),
+         shown: own.link.shown,
+diff --git a/apps/web/src/splitWorkspace.test.ts b/apps/web/src/splitWorkspace.test.ts
+index 45dc579f456..b74c6b1f323 100644
+--- a/apps/web/src/splitWorkspace.test.ts
++++ b/apps/web/src/splitWorkspace.test.ts
+@@ -6,13 +6,16 @@ import {
+   addSplitMember,
+   closeSplitPane,
+   emptySplitLayout,
++  followSplitGroups,
+   followSplitJoin,
+   joinSplitGroup,
+   layoutSplitTree,
+   moveSplitPane,
++  moveSplitSet,
+   navigateSplitLayout,
+   navigateSplitWorkspace,
+   openSplitPane,
++  orderSplitGroups,
+   promoteSplitPane,
+   recordSplitGroup,
+   removeSplitMember,
+@@ -241,6 +244,77 @@ describe("split workspace", () => {
+     expect(followSplitJoin(other, joined, server("a"), identity)).toBe(other);
+   });
+ 
++  it("keeps several sets of panels in one group", () => {
++    const names = (panes: SplitLayout["panes"] | undefined) =>
++      (panes ?? []).map(({ target }) => target.kind === "server" && target.threadRef.threadId);
++    const sets = (layout: SplitLayout) => [
++      names(layout.panes),
++      ...(layout.sets ?? []).map((set) => names(set.panes)),
++    ];
++    const loose = (layout: SplitLayout) =>
++      (layout.closed ?? []).map(
++        ({ target }) => target.kind === "server" && target.threadRef.threadId,
++      );
++    const beside = (layout: SplitLayout, id: string, groups: readonly SplitLayout[]) =>
++      openSplitPane(joinSplitGroup(layout, server(id), identity, groups), server(id), identity);
++    const show = (layout: SplitLayout, id: string, groups: readonly SplitLayout[]) =>
++      navigateSplitWorkspace(layout, server(id), identity, groups);
++
++    const first = beside(show(emptySplitLayout, "a", []), "b", []);
++    let groups = recordSplitGroup(
++      [],
++      ["c", "d", "e"].reduce((group, id) => addSplitMember(group, server(id)), first),
++    );
++    // Two loose threads side by side leave the first pair as it was.
++    const second = beside(show(first, "c", groups), "d", groups);
++    expect(sets(second)).toEqual([
++      ["c", "d"],
++      ["a", "b"],
++    ]);
++    expect(loose(second)).toEqual(["e"]);
++    groups = recordSplitGroup(groups, restoreSplitLayout(second));
++    expect(groups).toHaveLength(1);
++    const back = show(second, "b", groups);
++    expect(sets(back)).toEqual([
++      ["a", "b"],
++      ["c", "d"],
++    ]);
++    expect(back.active).toBe(first.panes[1]!.id);
++    const order = orderSplitGroups(groups, {});
++    expect(orderSplitGroups(recordSplitGroup(groups, back), order)).toEqual(order);
++
++    // A thread is in one set at a time. The one it leaves alone stays in the group.
++    const taken = openSplitPane(back, server("c"), identity);
++    expect(sets(taken)).toEqual([["a", "b", "c"]]);
++    expect(loose(taken)).toEqual(["d", "e"]);
++    expect(sets(removeSplitMember(back, splitTargetKey(server("c"))))).toEqual([["a", "b"]]);
++    const colors = [...back.panes, ...back.sets!.flatMap((set) => set.panes)].map(
++      ({ color }) => color,
++    );
++    expect(new Set(colors).size).toBe(4);
++
++    // A whole set moves to another group. What is on screen follows it.
++    const other = beside(show(emptySplitLayout, "x", []), "y", []);
++    groups = recordSplitGroup(recordSplitGroup([], back), other);
++    const moved = moveSplitSet(groups, other.groupId!, splitTargetKey(server("b")));
++    expect(moved.map(sets)).toEqual([
++      [["c", "d"]],
++      [
++        ["x", "y"],
++        ["a", "b"],
++      ],
++    ]);
++    expect(moved.map(loose)).toEqual([["e"], []]);
++    const followed = followSplitGroups(back, moved);
++    expect(sets(followed)).toEqual([
++      ["a", "b"],
++      ["x", "y"],
++    ]);
++    expect(followed).toMatchObject({ groupId: other.groupId, active: back.active });
++    expect(recordSplitGroup(moved, followed)).toHaveLength(2);
++    expect(moveSplitSet(groups, other.groupId!, splitTargetKey(server("e")))).toBe(groups);
++  });
++
+   it("turns a layout saved before groups existed into one", () => {
+     const { groupId: _groupId, ...saved } = openSplitPane(
+       navigateSplitLayout(emptySplitLayout, server("a"), identity),
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index fe57933a3eb..e3da35fd059 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -73,13 +73,7 @@ const targetSchema = Schema.Union([
+ const colorSchema = Schema.Int.check(
+   Schema.isBetween({ minimum: 0, maximum: SPLIT_COLOR_COUNT - 1 }),
+ );
+-const layoutSchema = Schema.Struct({
+-  /** The saved group this layout shows. A group has two or more threads, with open panels or not. */
+-  groupId: Schema.optional(Schema.String),
+-  /** The group's threads that have no open panel. Closing a panel puts its thread here. */
+-  closed: Schema.optional(
+-    Schema.Array(Schema.Struct({ target: targetSchema, color: colorSchema })),
+-  ),
++const setFields = {
+   panes: Schema.Array(
+     Schema.Struct({
+       id: Schema.String,
+@@ -92,6 +86,20 @@ const layoutSchema = Schema.Struct({
+   tree: Schema.optional(SplitTreeSchema),
+   columns: Schema.Number,
+   rows: Schema.Number,
++};
++const setSchema = Schema.Struct(setFields);
++/** Panels that show side by side. */
++type SplitSet = typeof setSchema.Type;
++const layoutSchema = Schema.Struct({
++  /** The saved group this layout shows. A group has two or more threads, with open panels or not. */
++  groupId: Schema.optional(Schema.String),
++  /** The group's threads that have no open panel. Closing a panel puts its thread here. */
++  closed: Schema.optional(
++    Schema.Array(Schema.Struct({ target: targetSchema, color: colorSchema })),
++  ),
++  /** The group's other sets of two or more panels. The layout's own panels are the set in use. */
++  sets: Schema.optional(Schema.Array(setSchema)),
++  ...setFields,
+ });
+ export type SplitLayout = typeof layoutSchema.Type;
+ export type SplitPane = SplitLayout["panes"][number];
+@@ -113,12 +121,67 @@ export function splitTargetKey(target: ThreadRouteTarget): string {
+ type Resolve = (target: ThreadRouteTarget) => ThreadRouteTarget;
+ const unresolved: Resolve = (target) => target;
+ 
+-/** Every thread of the layout's group: the open panels in order, then the closed ones. */
++/** Every thread of the layout's group: its panels in order, its other sets, then the closed ones. */
+ function splitMembers(layout: SplitLayout): readonly {
+   readonly target: ThreadRouteTarget;
+   readonly color?: number | undefined;
+ }[] {
+-  return [...layout.panes, ...(layout.closed ?? [])];
++  return [
++    ...layout.panes,
++    ...(layout.sets ?? []).flatMap((set) => set.panes),
++    ...(layout.closed ?? []),
++  ];
++}
++
++const hasPane = (set: SplitSet, key: string, resolve: Resolve) =>
++  set.panes.some(({ target }) => splitTargetKey(resolve(target)) === key);
++
++function setOf({ panes, active, orientation, tree, columns, rows }: SplitLayout): SplitSet {
++  return { panes, active, orientation, ...(tree ? { tree } : {}), columns, rows };
++}
++
++const keptThreads = (panes: SplitSet["panes"]) =>
++  panes.flatMap(({ target, color }) =>
++    target.kind === "draft" || color === undefined ? [] : [{ target, color }],
++  );
++
++/** The layout with these other sets. A set left with one panel breaks up, and its thread stays. */
++function withSets(layout: SplitLayout, sets: readonly SplitSet[]): SplitLayout {
++  const { sets: _sets, closed: before = [], ...rest } = layout;
++  const whole = sets.filter((set) => set.panes.length > 1);
++  const broken = sets.filter((set) => set.panes.length < 2);
++  const closed = [...broken.flatMap((set) => keptThreads(set.panes)), ...before];
++  return {
++    ...rest,
++    ...(whole.length > 0 ? { sets: whole } : {}),
++    ...(closed.length > 0 ? { closed } : {}),
++  };
++}
++
++/** Takes a thread out of the group's sets that are not in use. */
++function leaveSet(layout: SplitLayout, key: string, resolve: Resolve = unresolved): SplitLayout {
++  if (!layout.sets?.some((set) => hasPane(set, key, resolve))) return layout;
++  return withSets(
++    layout,
++    layout.sets.map((set) => {
++      const pane = set.panes.find(({ target }) => splitTargetKey(resolve(target)) === key);
++      return pane ? setOf(withoutPane({ ...emptySplitLayout, ...set }, pane.id)) : set;
++    }),
++  );
++}
++
++/** Puts the set that holds a thread in use. The one in use before takes its place. */
++function showSplitSet(layout: SplitLayout, key: string, resolve: Resolve): SplitLayout {
++  const next = layout.sets?.find((set) => hasPane(set, key, resolve));
++  if (!next || hasPane(layout, key, resolve)) return layout;
++  const { tree: _tree, ...rest } = layout;
++  return {
++    ...withSets(
++      rest,
++      layout.sets!.map((set) => (set === next ? setOf(layout) : set)),
++    ),
++    ...next,
++  };
+ }
+ 
+ function findSplitMember(layout: SplitLayout, key: string, resolve: Resolve = unresolved) {
+@@ -135,7 +198,7 @@ export function withSplitGroup(
+ ): SplitLayout {
+   if (splitMembers(layout).length < 2) {
+     if (!layout.closed && layout.panes.every((pane) => pane.color === undefined)) return layout;
+-    const { closed: _closed, ...rest } = layout;
++    const { closed: _closed, sets: _sets, ...rest } = layout;
+     return { ...rest, panes: layout.panes.map(({ color: _color, ...pane }) => pane) };
+   }
+   if (layout.groupId !== undefined && layout.panes.every((pane) => pane.color !== undefined))
+@@ -161,7 +224,7 @@ export function withoutSplitGroup(layout: SplitLayout): SplitLayout {
+     : emptySplitLayout;
+ }
+ 
+-export function layoutSplitTree(layout: SplitLayout): SplitTree | null {
++export function layoutSplitTree(layout: SplitSet): SplitTree | null {
+   if (layout.tree) return layout.tree;
+   const ids = layout.panes.map((pane) => pane.id);
+   const axis = layout.orientation;
+@@ -192,34 +255,46 @@ export function applySplitTree(layout: SplitLayout, tree: SplitTree): SplitLayou
+   return { ...layout, panes, tree };
+ }
+ 
+-export function restoreSplitLayout(layout: SplitLayout): SplitLayout {
++function restoreSet(set: SplitSet, targets: Set<string>): SplitSet {
+   const ids = new Set<string>();
+-  const targets = new Set<string>();
+-  const panes = layout.panes.filter(({ id, target }) => {
++  const panes = set.panes.filter(({ id, target }) => {
+     const key = splitTargetKey(target);
+-    if (!id || ids.has(id) || targets.has(key) || targets.size >= MAX_SPLIT_PANES) return false;
++    if (!id || ids.has(id) || targets.has(key) || ids.size >= MAX_SPLIT_PANES) return false;
+     ids.add(id);
+     targets.add(key);
+     return true;
+   });
+-  const { tree, closed: savedClosed, ...stored } = layout;
+-  const closed = savedClosed?.filter(({ target }) => {
++  const { tree, ...stored } = set;
++  const missing = new Set(ids);
++  const safeTree = tree ? restoreSplitTree(tree, missing) : null;
++  return {
++    ...stored,
++    ...(safeTree && missing.size === 0 ? { tree: safeTree } : {}),
++    panes,
++    active: panes.find((pane) => pane.id === set.active)?.id ?? panes[0]?.id ?? null,
++    columns: splitRatio(set.columns),
++    rows: splitRatio(set.rows),
++  };
++}
++
++export function restoreSplitLayout(layout: SplitLayout): SplitLayout {
++  const targets = new Set<string>();
++  const shown = restoreSet(setOf(layout), targets);
++  const sets = layout.sets?.map((set) => restoreSet(set, targets)) ?? [];
++  const closed = layout.closed?.filter(({ target }) => {
+     const key = splitTargetKey(target);
+     if (targets.has(key)) return false;
+     targets.add(key);
+     return true;
+   });
+-  const available = new Set(panes.map((pane) => pane.id));
+-  const safeTree = tree ? restoreSplitTree(tree, available) : null;
+-  return {
+-    ...stored,
+-    ...(safeTree && available.size === 0 ? { tree: safeTree } : {}),
+-    ...(closed?.length ? { closed } : {}),
+-    panes,
+-    active: panes.find((pane) => pane.id === layout.active)?.id ?? panes[0]?.id ?? null,
+-    columns: splitRatio(layout.columns),
+-    rows: splitRatio(layout.rows),
+-  };
++  return withSets(
++    {
++      ...(layout.groupId === undefined ? {} : { groupId: layout.groupId }),
++      ...(closed?.length ? { closed } : {}),
++      ...shown,
++    },
++    sets,
++  );
+ }
+ 
+ let liveLayout: SplitLayout | undefined;
+@@ -245,6 +320,8 @@ export function readSplitGroups(): readonly SplitLayout[] {
+ /** Takes a thread out of a layout and its group, together with its panel. */
+ export function removeSplitMember(layout: SplitLayout, key: string): SplitLayout {
+   const pane = layout.panes.find((candidate) => splitTargetKey(candidate.target) === key);
++  const left = leaveSet(layout, key);
++  if (left !== layout) return withSplitGroup(left);
+   const next = pane ? closeSplitPane(layout, pane.id) : layout;
+   if (!next.closed?.some(({ target }) => splitTargetKey(target) === key)) return next;
+   const { closed, ...rest } = next;
+@@ -289,6 +366,54 @@ export function followSplitJoin(
+   return removeSplitMember(layout, pane ? splitTargetKey(pane.target) : key);
+ }
+ 
++/** Moves the panels a thread sits among to another group, where they stay side by side. */
++export function moveSplitSet(
++  groups: readonly SplitLayout[],
++  groupId: string,
++  key: string,
++): readonly SplitLayout[] {
++  const from = groups.find((group) => findSplitMember(group, key));
++  const to = groups.find((group) => group.groupId === groupId);
++  if (!from || !to || from === to) return groups;
++  const { sets = [], ...source } = showSplitSet(from, key, unresolved);
++  if (source.panes.length < 2 || !hasPane(source, key, unresolved)) return groups;
++  const taken = splitMembers(to).flatMap((member) => member.color ?? []);
++  const used = splitColorsOf(groups);
++  const moved = {
++    ...setOf(source),
++    panes: source.panes.map((pane) => {
++      const color =
++        pane.color === undefined || taken.includes(pane.color)
++          ? pickSplitColor(taken, used)
++          : pane.color;
++      taken.push(color);
++      return { ...pane, color };
++    }),
++  };
++  const { tree: _tree, ...left } = source;
++  const [next, ...others] = sets;
++  const rest = withSets({ ...left, panes: [], active: null, ...next }, others);
++  return groups.flatMap((group) => {
++    if (group === to) return [withSets(to, [...(to.sets ?? []), moved])];
++    if (group === from) return splitMembers(rest).length > 1 ? [rest] : [];
++    return [group];
++  });
++}
++
++/** The layout on screen after the saved groups changed: the same panels, in the group they are in. */
++export function followSplitGroups(
++  layout: SplitLayout,
++  groups: readonly SplitLayout[],
++): SplitLayout {
++  const pane = layout.panes.find(({ id }) => id === layout.active) ?? layout.panes[0];
++  if (!pane || layout.groupId === undefined) return layout;
++  const key = splitTargetKey(pane.target);
++  const group = groups.find((candidate) => findSplitMember(candidate, key));
++  return group
++    ? { ...showSplitSet(group, key, unresolved), active: layout.active }
++    : withoutSplitGroup(layout);
++}
++
+ /**
+  * Stores `layout` in place of its group. A thread is in one group at a time, so the other groups
+  * give up its threads, and a group left with one thread is gone. A layout with no group leaves the
+@@ -316,7 +441,9 @@ export function recordSplitGroup(
+ export function readSplitDraftIds(): ReadonlySet<string> {
+   return new Set(
+     [readSplitLayout(), ...readSplitGroups()].flatMap((layout) =>
+-      layout.panes.flatMap(({ target }) => (target.kind === "draft" ? [target.draftId] : [])),
++      splitMembers(layout).flatMap(({ target }) =>
++        target.kind === "draft" ? [target.draftId] : [],
++      ),
+     ),
+   );
+ }
+@@ -349,14 +476,15 @@ export interface SplitLink {
+   readonly groupId: string;
+   /** One of the group's threads is on screen. */
+   readonly shown: boolean;
+-  /** Where the group's panels sit side by side. Empty with fewer than two. */
+-  readonly cells: readonly SplitCell[];
+-  /** The thread keys the user sorted, first to last. Any other thread lists after them. */
++  /** Where the panels of each set sit side by side. */
++  readonly sets: ReadonlyArray<readonly SplitCell[]>;
++  /** The thread keys in the order they list. Any other thread lists after them. */
+   readonly order?: readonly string[];
+-  /** Thread keys, panels first, each with its color and which of the cells it has. */
++  /** Thread keys, each with its color, the set it has a panel in and which cell of it. */
+   readonly members: ReadonlyArray<{
+     readonly key: string;
+     readonly color: number;
++    readonly set: number | null;
+     readonly cell: number | null;
+   }>;
+ }
+@@ -370,21 +498,38 @@ let liveOrder: SplitOrder | undefined;
+ const readSplitOrder = (): SplitOrder =>
+   liveOrder ?? readLocalStorageValue(orderStorageKey, NO_ORDER, orderSchema);
+ 
+-/** Saves the order a group's threads list in. Its panels stay where they are. */
+-export function saveSplitOrder(groupId: string, keys: readonly string[]) {
+-  const saved = new Set(readSplitGroups().map((group) => group.groupId));
+-  liveOrder = Object.fromEntries([
+-    ...Object.entries(readSplitOrder()).filter(([id]) => id !== groupId && saved.has(id)),
+-    [groupId, keys],
+-  ]);
++function storeSplitOrder(order: SplitOrder) {
++  liveOrder = order;
+   try {
+-    setLocalStorageItem(orderStorageKey, liveOrder, orderSchema);
++    setLocalStorageItem(orderStorageKey, order, orderSchema);
+   } catch {
+     // As for the groups: the order still works until the window closes.
+   }
++}
++
++/** Saves the order a group's threads list in. Its panels stay where they are. */
++export function saveSplitOrder(groupId: string, keys: readonly string[]) {
++  storeSplitOrder({ ...readSplitOrder(), [groupId]: keys });
+   for (const listener of layoutListeners) listener();
+ }
+ 
++/** Every thread keeps its place while the group's sets take turns on screen. New ones go last. */
++export function orderSplitGroups(groups: readonly SplitLayout[], order: SplitOrder): SplitOrder {
++  return Object.fromEntries(
++    groups.map((group) => {
++      const keys = splitMembers(group).map(({ target }) => splitTargetKey(target));
++      const known = order[group.groupId!] ?? [];
++      return [
++        group.groupId!,
++        [
++          ...known.filter((key) => keys.includes(key)),
++          ...keys.filter((key) => !known.includes(key)),
++        ],
++      ];
++    }),
++  );
++}
++
+ function subscribeSplitGroups(listener: () => void) {
+   // Windows share the groups, so take over what another one saved.
+   const adopt = (event: StorageEvent) => {
+@@ -428,22 +573,27 @@ export function useSplitLinksSnapshot(): string {
+     const { panes } = readSplitLayout();
+     const orders = readSplitOrder();
+     const links: SplitLink[] = readSplitGroups().map((group) => {
+-      const tree = group.panes.length > 1 ? layoutSplitTree(group) : null;
+-      const order = tree ? splitTreePanes(tree) : [];
+-      const paneIds = new Map(group.panes.map((pane) => [splitTargetKey(pane.target), pane.id]));
+-      const cellOf = (key: string) => {
+-        const cell = order.indexOf(paneIds.get(key) ?? "");
+-        return cell < 0 ? null : cell;
+-      };
++      const trees = [setOf(group), ...(group.sets ?? [])].flatMap((set) => {
++        const tree = set.panes.length > 1 ? layoutSplitTree(set) : null;
++        return tree ? [{ tree, panes: set.panes }] : [];
++      });
++      const cellByKey = new Map(
++        trees.flatMap(({ tree, panes: own }, set) => {
++          const ids = splitTreePanes(tree);
++          return own.map(
++            ({ id, target }) => [splitTargetKey(target), { set, cell: ids.indexOf(id) }] as const,
++          );
++        }),
++      );
+       return {
+         groupId: group.groupId!,
+         order: orders[group.groupId!] ?? [],
+         shown: panes.some((pane) => findSplitMember(group, splitTargetKey(pane.target))),
+-        cells: tree ? sketchSplitTree(tree) : [],
++        sets: trees.map(({ tree }) => sketchSplitTree(tree)),
+         members: splitMembers(group).map(({ target, color }) => ({
+           key: splitTargetKey(target),
+           color: color ?? 0,
+-          cell: cellOf(splitTargetKey(target)),
++          ...(cellByKey.get(splitTargetKey(target)) ?? { set: null, cell: null }),
+         })),
+       };
+     });
+@@ -458,6 +608,8 @@ function storeSplitGroups(groups: readonly SplitLayout[]) {
+   } catch {
+     // As below: the groups still work until the window closes.
+   }
++  const order = orderSplitGroups(groups, readSplitOrder());
++  if (JSON.stringify(order) !== JSON.stringify(readSplitOrder())) storeSplitOrder(order);
+ }
+ 
+ export function saveSplitLayout(layout: SplitLayout) {
+@@ -532,14 +684,17 @@ export function navigateSplitWorkspace(
+   resolve: Resolve,
+   groups: readonly SplitLayout[],
+ ): SplitLayout {
+-  const home = findSplitPane(layout, target, resolve)
+-    ? layout
+-    : groups.find((group) => findSplitPane(group, target, resolve));
++  const key = splitTargetKey(resolve(target));
++  const home = [layout, ...groups].find((group) =>
++    [group, ...(group.sets ?? [])].some((set) => hasPane(set, key, resolve)),
++  );
+   if (home && (home.groupId !== undefined || home.panes.length > 1))
+     // A layout saved before groups existed becomes one here.
+-    return withSplitGroup(navigateSplitLayout(home, target, resolve), splitColorsOf(groups));
++    return withSplitGroup(
++      navigateSplitLayout(showSplitSet(home, key, resolve), target, resolve),
++      splitColorsOf(groups),
++    );
+   const alone = navigateSplitLayout(withoutSplitGroup(layout), target, resolve);
+-  const key = splitTargetKey(resolve(target));
+   const color = groups.flatMap((group) => findSplitMember(group, key, resolve)?.color ?? [])[0];
+   return color === undefined
+     ? alone
+@@ -548,7 +703,8 @@ export function navigateSplitWorkspace(
+ 
+ /**
+  * The layout as part of the group that a thread opened beside it belongs in: the group of the
+- * thread on screen, else the incoming thread's. That group's other threads wait as closed.
++ * thread on screen, else the incoming thread's. That group's own panels stay side by side as one of
++ * its sets.
+  */
+ export function joinSplitGroup(
+   layout: SplitLayout,
+@@ -557,36 +713,46 @@ export function joinSplitGroup(
+   groups: readonly SplitLayout[],
+ ): SplitLayout {
+   const [pane] = layout.panes;
+-  if (!pane || layout.panes.length > 1 || layout.closed) return layout;
++  if (!pane || layout.panes.length > 1 || layout.closed || layout.sets) return layout;
+   const paneKey = splitTargetKey(resolve(pane.target));
+   const incomingKey = splitTargetKey(resolve(incoming));
+   const group =
+     groups.find((candidate) => findSplitMember(candidate, paneKey, resolve)) ??
+     groups.find((candidate) => findSplitMember(candidate, incomingKey, resolve));
+   if (!group?.groupId) return layout;
+-  return {
+-    ...withoutSplitGroup(layout),
+-    orientation: layout.orientation,
+-    groupId: group.groupId,
+-    closed: splitMembers(group).flatMap((member) => {
+-      const target = resolve(member.target);
+-      return member.color === undefined ||
+-        target.kind === "draft" ||
+-        splitTargetKey(target) === paneKey
+-        ? []
+-        : [{ target, color: member.color }];
+-    }),
+-    panes: [
+-      { id: pane.id, target: pane.target, color: findSplitMember(group, paneKey, resolve)?.color },
+-    ],
+-  };
++  const { closed } = group;
++  const others = withSets(
++    {
++      ...withoutSplitGroup(layout),
++      orientation: layout.orientation,
++      groupId: group.groupId,
++      ...(closed ? { closed } : {}),
++      panes: [
++        {
++          id: pane.id,
++          target: pane.target,
++          color: findSplitMember(group, paneKey, resolve)?.color,
++        },
++      ],
++    },
++    [setOf(group), ...(group.sets ?? [])].map((set) => ({
++      ...set,
++      panes: set.panes.map((each) => ({ ...each, target: resolve(each.target) })),
++    })),
++  );
++  return takeClosed(others, pane.target, resolve).rest;
+ }
+ 
+-/** Moves a thread that is about to get a panel out of the closed ones, with its color. */
++/** Moves a thread that is about to get a panel here out of its old place, with its color. */
+ function takeClosed(layout: SplitLayout, target: ThreadRouteTarget, resolve: Resolve) {
+   const key = splitTargetKey(resolve(target));
+   const own = layout.closed?.find((member) => splitTargetKey(resolve(member.target)) === key);
+-  if (!own) return { rest: layout, color: undefined };
++  if (!own) {
++    const pane = layout.sets
++      ?.flatMap((set) => set.panes)
++      .find((each) => splitTargetKey(resolve(each.target)) === key);
++    return { rest: pane ? leaveSet(layout, key, resolve) : layout, color: pane?.color };
++  }
+   const { closed, ...rest } = layout;
+   const others = closed!.filter((member) => member !== own);
+   return { rest: { ...rest, ...(others.length > 0 ? { closed: others } : {}) }, color: own.color };
+@@ -648,21 +814,24 @@ export function openSplitPane(
+   return applySplitTree(next, placeSplitTreePane(tree, id, destination, edge, false));
+ }
+ 
+-/** Closes a panel. Its thread stays in the group. */
+-export function closeSplitPane(layout: SplitLayout, id: string): SplitLayout {
++function withoutPane(layout: SplitLayout, id: string): SplitLayout {
+   const index = layout.panes.findIndex((pane) => pane.id === id);
+-  const closing = layout.panes[index];
+-  if (!closing) return layout;
+   const panes = layout.panes.filter((pane) => pane.id !== id);
+   const { tree, ...rest } = layout;
+   const remaining = tree ? removeSplitTreePane(tree, id) : null;
+-  return withSplitGroup({
++  return {
+     ...rest,
+     ...(remaining ? { tree: remaining } : {}),
+-    ...closedWith(layout, closing),
+     panes,
+     active: layout.active === id ? ((panes[index] ?? panes[index - 1])?.id ?? null) : layout.active,
+-  });
++  };
++}
++
++/** Closes a panel. Its thread stays in the group. */
++export function closeSplitPane(layout: SplitLayout, id: string): SplitLayout {
++  const closing = layout.panes.find((pane) => pane.id === id);
++  if (!closing) return layout;
++  return withSplitGroup({ ...withoutPane(layout, id), ...closedWith(layout, closing) });
+ }
+ 
+ export function moveSplitPane(
+@@ -726,6 +895,21 @@ export function joinSavedSplitGroup(groupId: string, threadRef: ScopedThreadRef)
+   for (const listener of layoutListeners) listener();
+ }
+ 
++export const SPLIT_GROUPS_EVENT = "t3code:split-groups";
++
++/** Moves a thread and the panels beside it into another saved group. */
++export function moveSavedSplitSet(groupId: string, key: string) {
++  const groups = readSplitGroups();
++  const next = moveSplitSet(groups, groupId, key);
++  if (next === groups) return;
++  storeSplitGroups(next);
++  // The workspace saves what is on screen, so it has to follow.
++  window.dispatchEvent(
++    new CustomEvent<readonly SplitLayout[]>(SPLIT_GROUPS_EVENT, { detail: next }),
++  );
++  for (const listener of layoutListeners) listener();
++}
++
+ export const SPLIT_NEW_THREAD_EVENT = "t3code:split-new-thread";
+ const SPLIT_NEW_THREAD_DRAG_TYPE = "application/x-t3code-new-split-thread";
+ 
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index 21c6bb46fed..ac033bbccd5 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -327,3 +327,129 @@ test(
+     expect(await titles()).toEqual(["Alpha"]);
+   },
+ );
++
++test(
++  "One group holds several sets of panels, and each set moves as one",
++  WEB,
++  async ({ app, browser, screen, t3 }) => {
++    const project = await t3.project("Sets project");
++    const make = (title: string) =>
++      t3.thread({ project, title, messages: [`${title} history`], model: "showcase" });
++    const [one, two, three, four, five] = await Promise.all([
++      make("Set one"),
++      make("Set two"),
++      make("Set three"),
++      make("Set four"),
++      make("Set five"),
++    ]);
++    const names = new Map<string, number>(
++      [one, two, three, four, five].map((thread, index) => [thread.threadId, index + 1]),
++    );
++    await browser.setViewport({ width: 1440, height: 950 });
++    await t3.open("/settings/labs");
++    const warning = screen.getByRole("button", "I understand", { exact: true });
++    await warning.click();
++    await screen.getByRole("switch", "Split Workspace", { exact: true }).click();
++    const panels = browser.locator("[data-split-pane]");
++    const row = (threadId: string) => browser.locator(`[data-sidebar-row$=":${threadId}"]`);
++    const choose = async (threadId: string, item: string) => {
++      await browser.evaluate((key) => {
++        const target = document.querySelector(`[data-sidebar-row$=":${key}"]`)!;
++        const box = target.getBoundingClientRect();
++        target.dispatchEvent(
++          new MouseEvent("contextmenu", {
++            bubbles: true,
++            cancelable: true,
++            clientX: box.left + 20,
++            clientY: box.top + 10,
++          }),
++        );
++        return null;
++      }, threadId);
++      await screen.getByRole("menuitem", item, { exact: true }).click();
++      await expect(browser.locator('[role="menu"]')).toHaveCount(0);
++    };
++    // Each listed row of the project's groups: its number, and the first number of its panels.
++    const listed = async () => {
++      const rows = await browser.evaluate(() =>
++        [...document.querySelectorAll<HTMLElement>("[data-split-link]")].map((item) => [
++          item.dataset.threadItem!.replace(/^[^:]*:/, ""),
++          item.querySelector("[data-split-panel]") !== null,
++        ]),
++      );
++      return rows.flatMap(([id, marked]) => {
++        const number = names.get(String(id));
++        return number === undefined ? [] : [`${number}${marked ? "*" : ""}`];
++      });
++    };
++    const titles = () =>
++      browser.evaluate(() =>
++        [
++          ...document.querySelectorAll(
++            '[data-split-pane]:not([hidden]) [data-testid="composer-editor"]',
++          ),
++        ].map((box) => box.getAttribute("aria-label")!.replace("Message ", "")),
++      );
++    const drag = async (from: string, to: string, name: string, part = 1) => {
++      const middle = (id: string) =>
++        browser.evaluate((key) => {
++          const box = document
++            .querySelector(`[data-sidebar-row$=":${key}"]`)!
++            .getBoundingClientRect();
++          return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
++        }, id);
++      await browser.evaluate(async () => {
++        await Promise.allSettled(document.getAnimations().map((item) => item.finished));
++        return null;
++      });
++      const start = await middle(from);
++      await browser.mouse.move(start.x, start.y);
++      await browser.mouse.down();
++      await browser.mouse.move(start.x, start.y + 8);
++      const lifted = await middle(from);
++      const end = await middle(to);
++      const travel = (end.y - lifted.y) * part;
++      for (let step = 1; step <= 10; step += 1)
++        await browser.mouse.move(start.x, start.y + 8 + (travel * step) / 10);
++      await app.screenshot(name);
++      await browser.mouse.up();
++    };
++
++    await t3.open(one);
++    await screen.getByRole("textbox", "Message Set one", { exact: true }).waitFor();
++    await choose(two.threadId, "Open to the side");
++    await expect(panels).toHaveCount(2);
++    await row(three.threadId).click();
++    await expect(panels).toHaveCount(1);
++    await choose(four.threadId, "Open to the side");
++    await expect(panels).toHaveCount(2);
++    await app.screenshot("split-sets-two-groups");
++
++    // The whole pair on screen joins the other group, and stays on screen.
++    const shown = await titles();
++    await drag(three.threadId, one.threadId, "split-sets-join");
++    await expect(browser.locator('[data-sidebar-row^="split:"]')).toHaveCount(1);
++    await expect.poll(listed).toEqual(["1*", "2*", "3*", "4*"]);
++    expect(await titles()).toEqual(shown);
++
++    // Each pair opens on its own, and neither breaks the other.
++    await row(two.threadId).click();
++    await expect.poll(titles).not.toEqual(shown);
++    await expect(panels).toHaveCount(2);
++    await drag(five.threadId, one.threadId, "split-sets-loose");
++    await expect.poll(listed).toEqual(["1*", "2*", "3*", "4*", "5"]);
++
++    // Dragging either thread of a pair moves both.
++    await drag(two.threadId, four.threadId, "split-sets-sort-down");
++    await expect.poll(listed).toEqual(["3*", "4*", "1*", "2*", "5"]);
++    await drag(five.threadId, three.threadId, "split-sets-sort-up");
++    await expect.poll(listed).toEqual(["5", "3*", "4*", "1*", "2*"]);
++    await browser.reload();
++    await expect(panels).toHaveCount(2);
++    await expect.poll(listed).toEqual(["5", "3*", "4*", "1*", "2*"]);
++    await row(four.threadId).click();
++    await expect.poll(titles).toEqual(shown);
++    await expect.poll(listed).toEqual(["5", "3*", "4*", "1*", "2*"]);
++    await app.screenshot("split-sets-sorted");
++  },
++);

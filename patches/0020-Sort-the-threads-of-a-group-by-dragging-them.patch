@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cebeuq <144513033+cebeuq@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 22:55:53 -0800
-Subject: [PATCH 20/20] Sort the threads of a group by dragging them
+Subject: [PATCH 20/21] Sort the threads of a group by dragging them
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
