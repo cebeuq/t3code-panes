@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:55:53 -0800
+Subject: [PATCH 20/20] Sort the threads of a group by dragging them
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.drag.ts       | 38 ++++++++++++-
+ apps/web/src/components/Sidebar.logic.ts      |  2 +
+ apps/web/src/components/Sidebar.tsx           | 54 ++++++++++++++++---
+ .../components/sidebar/SidebarSplitHeader.tsx | 11 ++++
+ .../components/sidebar/SidebarThreadRow.tsx   | 18 ++++++-
+ .../src/components/sidebar/splitLinks.test.ts | 27 +++++++++-
+ apps/web/src/components/sidebar/splitLinks.ts | 27 ++++++++--
+ apps/web/src/splitWorkspace.ts                | 33 +++++++++++-
+ scripts/scenarios/split-groups.e2e.ts         | 39 ++++++++++++++
+ 9 files changed, 229 insertions(+), 20 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.drag.ts b/apps/web/src/components/Sidebar.drag.ts
+index 8cab2e68de0..ff84bd7fa3a 100644
+--- a/apps/web/src/components/Sidebar.drag.ts
++++ b/apps/web/src/components/Sidebar.drag.ts
+@@ -180,6 +180,20 @@ export function createSidebarCollisionDetection(
+   };
+ }
+ 
++/** The rows of a split group's box, when a drag over `overIndex` sorts inside it. */
++function splitBoxOfDrag(items: readonly SidebarListItem[], activeIndex: number, overIndex: number) {
++  const splitAt = (index: number) => {
++    const item = items[index];
++    return item?.kind === "thread" ? item.split : undefined;
++  };
++  const split = splitAt(activeIndex);
++  if (split === undefined || overIndex === activeIndex || splitAt(overIndex) !== split) return null;
++  return [...items.keys()].filter((index) => splitAt(index) === split);
++}
++
++/** A split group's header line in px at the 16px default. */
++const SPLIT_HEADER_HEIGHT = 28;
++
+ export function createSidebarSortingStrategy(input: {
+   items: readonly SidebarListItem[];
+   enabled?: boolean;
+@@ -197,7 +211,26 @@ export function createSidebarSortingStrategy(input: {
+   let previous: Pick<Layout, "rects" | "activeIndex" | "overIndex"> | undefined;
+   let transforms: ReturnType<SortingStrategy>[] = [];
+ 
+-  function project({ rects, activeIndex, overIndex }: Layout) {
++  // Only the box's own rows move, below its header, whichever row holds that.
++  function projectSplitBox(layout: Layout, box: readonly number[]) {
++    const { rects, activeIndex, overIndex } = layout;
++    const result = [...project({ ...layout, overIndex: activeIndex })];
++    const shelf = rects[items.findIndex(isShelfHeader)];
++    const header = SPLIT_HEADER_HEIGHT * (shelf?.height ? shelf.height / 32 : 1);
++    const inset = (index: number) => (index === box[0] ? header : 0);
++    let top = (rects[box[0]!]?.top ?? 0) + header;
++    const order = box.filter((index) => index !== activeIndex);
++    order.splice(box.indexOf(overIndex), 0, activeIndex);
++    for (const index of order) {
++      const rect = rects[index];
++      if (!rect) continue;
++      if (index !== activeIndex) result[index] = offsetBy(top - rect.top - inset(index));
++      top += rect.height - inset(index);
++    }
++    return result;
++  }
++
++  function project({ rects, activeIndex, overIndex }: Layout): ReturnType<SortingStrategy>[] {
+     const active = items[activeIndex];
+     const over = items[overIndex] ?? active;
+     if (!active || active.kind === "marker" || !over || !rects[0]) return [];
+@@ -375,7 +408,8 @@ export function createSidebarSortingStrategy(input: {
+       previous.overIndex !== args.overIndex
+     ) {
+       previous = args;
+-      transforms = project(args);
++      const box = splitBoxOfDrag(items, args.activeIndex, args.overIndex);
++      transforms = box ? projectSplitBox(args, box) : project(args);
+     }
+     return transforms[args.index] ?? stationary;
+   };
+diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
+index 7dfdd7df048..50dbab31c48 100644
+--- a/apps/web/src/components/Sidebar.logic.ts
++++ b/apps/web/src/components/Sidebar.logic.ts
+@@ -232,6 +232,8 @@ export type SidebarListItem =
+       readonly section: SidebarSection;
+       /** The thread group this row lists under. */
+       readonly group?: string;
++      /** The open split group whose box this row is in. The box's first row holds its header. */
++      readonly split?: string;
+       /** A member of a collapsed group. It keeps its place in the order and draws no row. */
+       readonly hidden?: true;
+     }
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 2d6d8f412dd..b16e8e48ff6 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -155,6 +155,7 @@ import {
+   SPLIT_OPEN_EVENT,
+   SPLIT_WORKSPACE_QUERY,
+   joinSavedSplitGroup,
++  saveSplitOrder,
+   startSplitDraftDrag,
+   type SplitLink,
+   useSplitWorkspacePreference,
+@@ -164,6 +165,7 @@ import {
+ } from "../splitWorkspace";
+ import {
+   markSplitRows,
++  moveInSplitBox,
+   readSplitLinks,
+   sectionSplitLinks,
+   splitRowAt,
+@@ -1235,6 +1237,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     readonly targetSection: SidebarSection | null;
+     /** The group the dragged thread would join or stay in. */
+     readonly targetGroup: string | null;
++    /** The split group whose rows the drag is sorting. */
++    readonly sortingSplit: string | undefined;
+     readonly contextDrag: boolean;
+     /** How far drop hints and a row turning into a card can reach past the list end. */
+     readonly reach: number;
+@@ -2135,6 +2139,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     };
+   };
+ 
++  // The split group a drag over `overId` sorts: both rows are in its open box.
++  const splitSortedBy = useStableCallback((activeKey: string, overId: string) => {
++    const link = isInCollapsedSplit(activeKey) ? undefined : splitHeaderOf(activeKey);
++    return link?.box.includes(overId) ? link.groupId : undefined;
++  });
++  const planSplitSort = useStableCallback((activeKey: string, overId: string) => {
++    const groupId = splitSortedBy(activeKey, overId);
++    const keys = moveInSplitBox(splitHeaderOf(activeKey)?.box ?? [], activeKey, overId);
++    return groupId !== undefined && keys ? { groupId, keys } : null;
++  });
+   const splitGroupOf = useStableCallback((key: string) => splitRowLinkByKey.get(key)?.groupId);
+   const joinSplitGroupByDrop = useStableCallback((key: string, row: string, groupId: string) => {
+     const thread = threadByKey.get(key);
+@@ -2575,6 +2589,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       activeSection,
+       targetSection: activeSection,
+       targetGroup: outlines.get(activeKey)?.group.id ?? null,
++      sortingSplit: splitSortedBy(activeKey, activeKey),
+       contextDrag: false,
+       // Two labels, the hints, and a slim row turning into a card, less the space above the shelves
+       // and the room the list gains for the labels.
+@@ -2625,7 +2640,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         const outline = outlines.get(key);
+         if (!outline) {
+           // The first row of a collapsed split draws the whole block.
+-          const hidden = isInCollapsedSplit(key) && splitHeaderOf(key)!.position !== "first";
++          const header = splitHeaderOf(key);
++          if (!header) return [{ kind: "thread", key, section }];
++          if (!isInCollapsedSplit(key))
++            return [{ kind: "thread", key, section, split: header.groupId }];
++          const hidden = header.position !== "first";
+           return [{ kind: "thread", key, section, ...(hidden ? { hidden: true as const } : {}) }];
+         }
+         const group = outline.group.id;
+@@ -2752,12 +2771,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       : null;
+     const targetSection = target?.section ?? null;
+     const targetGroup = target?.group ?? null;
++    const sortingSplit = event.over
++      ? splitSortedBy(String(event.active.id), String(event.over.id))
++      : undefined;
+     setDragState((current) =>
+       current === null ||
+       current.activeKey !== String(event.active.id) ||
+-      (current.targetSection === targetSection && current.targetGroup === targetGroup)
++      (current.targetSection === targetSection &&
++        current.targetGroup === targetGroup &&
++        current.sortingSplit === sortingSplit)
+         ? current
+-        : { ...current, targetSection, targetGroup },
++        : { ...current, targetSection, targetGroup, sortingSplit },
+     );
+   };
+ 
+@@ -2890,15 +2914,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const dndCollisionDetection =
+     draggedKey === undefined
+       ? createSidebarCollisionDetection(() => true)
+-      : createSidebarCollisionDetection((id) => planDrop(draggedKey, id) !== null, {
+-          items: sidebarListItems,
+-          activationY: dragActivationY ?? null,
+-          claimed: isOverSplitGroup,
+-        });
++      : createSidebarCollisionDetection(
++          (id) => planSplitSort(draggedKey, id) !== null || planDrop(draggedKey, id) !== null,
++          {
++            items: sidebarListItems,
++            activationY: dragActivationY ?? null,
++            claimed: isOverSplitGroup,
++          },
++        );
+   const handleThreadDragEnd = (event: DragEndEvent) => {
+     if (projectFolders !== null) return;
+     // dnd-kit publishes `over` in an effect, one commit behind the measured collisions.
+     const overId = event.collisions?.[0]?.id ?? event.over?.id;
++    const sorted =
++      overId === undefined ? null : planSplitSort(String(event.active.id), String(overId));
++    if (sorted) {
++      saveSplitOrder(sorted.groupId, sorted.keys);
++      return;
++    }
+     const planned = overId === undefined ? null : planDrop(String(event.active.id), String(overId));
+     if (planned === null) return;
+     const { plan, target, thread: activeThread, group } = planned;
+@@ -4328,6 +4361,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           splitHeaderGroupId={
+                             splitHeader?.position === "first" ? splitHeader.groupId : undefined
+                           }
++                          splitSorting={
++                            splitHeader?.position === "first" &&
++                            !isContextDrag &&
++                            dragState?.sortingSplit === splitHeader.groupId
++                          }
+                           splitCount={splitHeader?.box.length}
+                           onSplitToggle={toggleSplitGroup}
+                           layout={rowLayout}
+diff --git a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+index 09d14bcc148..dbb777bcee1 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+@@ -1,5 +1,6 @@
+ import { useGT } from "gt-react";
+ import { ChevronDownIcon } from "lucide-react";
++import type { CSSProperties } from "react";
+ 
+ import { cn } from "~/lib/utils";
+ 
+@@ -11,6 +12,10 @@ export function SidebarSplitHeader(props: {
+   groupId: string;
+   count: number;
+   hidden: boolean;
++  /** The row that draws the top of the box is lifted, so the header draws it. */
++  boxed: boolean;
++  shown: boolean | undefined;
++  style: CSSProperties | undefined;
+   onToggle: (groupId: string) => void;
+ }) {
+   const gt = useGT();
+@@ -22,9 +27,15 @@ export function SidebarSplitHeader(props: {
+       onClick={() => props.onToggle(props.groupId)}
+       // The row around it starts a thread drag.
+       onPointerDown={(event) => event.stopPropagation()}
++      style={props.style}
+       className={cn(
+         SPLIT_HEADER_CLASS_NAME,
+         "h-7 text-xs font-medium text-sidebar-muted-foreground hover:text-sidebar-foreground",
++        props.boxed && "rounded-b-none border-x border-t",
++        props.boxed &&
++          (props.shown
++            ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
++            : "border-sidebar-foreground/15 bg-sidebar-foreground/3"),
+         props.hidden && "invisible",
+       )}
+     >
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 2d55f1754ae..5cb59f0dc29 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -909,6 +909,8 @@ type SidebarThreadRowProps = {
+   /** The first row of a box carries its header: the group, and how many rows the box has. */
+   splitHeaderGroupId?: string | undefined;
+   splitCount?: number | undefined;
++  /** The group's rows are being sorted. The header this row holds stays where it is. */
++  splitSorting?: boolean | undefined;
+   onSplitToggle?: ((groupId: string) => void) | undefined;
+   layout: SidebarRowLayout;
+   navigationParent?: string | undefined;
+@@ -2209,7 +2211,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       // The hints are the rendered heights inside py-0.5. Revealing the open thread measures rows
+       // that have not rendered yet, so a hint off by a pixel lands it a pixel short per row above.
+       className={cn(
+-        "list-none py-0.5 [content-visibility:auto]",
++        "list-none py-0.5",
++        // The header leaves the row's own bounds while it stays behind.
++        !props.splitSorting && "[content-visibility:auto]",
+         sortable?.isDragging && "relative z-20",
+         props.dragInGroup && "ps-5",
+         splitPosition &&
+@@ -2237,7 +2241,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           groupId={props.splitHeaderGroupId}
+           count={props.splitCount ?? 0}
+           // Keeps its room while the row is dragged, so the list does not jump.
+-          hidden={splitPosition === undefined}
++          hidden={splitPosition === undefined && !props.splitSorting}
++          boxed={splitPosition === undefined}
++          shown={props.splitShown}
++          style={
++            props.splitSorting && sortable?.transform
++              ? {
++                  transform: `translate3d(0, ${-sortable.transform.y}px, 0)`,
++                  transition: sortable.transition,
++                }
++              : undefined
++          }
+           onToggle={props.onSplitToggle}
+         />
+       ) : null}
+diff --git a/apps/web/src/components/sidebar/splitLinks.test.ts b/apps/web/src/components/sidebar/splitLinks.test.ts
+index 1f659d28cc8..d83110701de 100644
+--- a/apps/web/src/components/sidebar/splitLinks.test.ts
++++ b/apps/web/src/components/sidebar/splitLinks.test.ts
+@@ -2,7 +2,14 @@ import { describe, expect, it } from "vite-plus/test";
+ 
+ import type { SplitLink } from "../../splitWorkspace";
+ import { splitColorCss } from "../../splitColors";
+-import { clusterSplitLinks, splitPanels, sectionSplitLinks, splitRowLinks } from "./splitLinks";
++import {
++  clusterSplitLinks,
++  moveInSplitBox,
++  readSplitLinks,
++  splitPanels,
++  sectionSplitLinks,
++  splitRowLinks,
++} from "./splitLinks";
+ 
+ const link = (groupId: string, keys: readonly string[], shown = false, cells = 0): SplitLink => ({
+   groupId,
+@@ -24,6 +31,24 @@ describe("split links", () => {
+     ]);
+   });
+ 
++  it("keeps the order a group was sorted in, and lists threads that joined later last", () => {
++    const sorted = {
++      ...link("one", ["a", "b", "c", "d"], false, 2),
++      order: ["c", "gone", "a", "d"],
++    };
++    const [read] = readSplitLinks(JSON.stringify([sorted]));
++    expect(read!.members.map(({ key, cell }) => [key, cell])).toEqual([
++      ["c", null],
++      ["a", 0],
++      ["d", null],
++      ["b", 1],
++    ]);
++    expect(moveInSplitBox(["a", "b", "c"], "a", "c")).toEqual(["b", "c", "a"]);
++    expect(moveInSplitBox(["a", "b", "c"], "c", "a")).toEqual(["c", "a", "b"]);
++    expect(moveInSplitBox(["a", "b"], "a", "a")).toBeNull();
++    expect(moveInSplitBox(["a", "b"], "a", "x")).toBeNull();
++  });
++
+   it("lists a whole group under Pinned when one of its threads is pinned", () => {
+     const links = [link("one", ["a", "p", "b"]), link("two", ["c", "d"])];
+     const sections = sectionSplitLinks(["q", "p"], ["b", "d", "x", "a", "c"], links, (key) => key);
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index 810e2d661e4..ace96689644 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -25,13 +25,30 @@ function listedKey(key: string): string {
+ }
+ 
+ export function readSplitLinks(snapshot: string): readonly SplitLink[] {
+-  return (JSON.parse(snapshot) as SplitLink[]).map((link) => ({
+-    ...link,
+-    members: link.members.map((member) => ({ ...member, key: listedKey(member.key) })),
+-  }));
++  return (JSON.parse(snapshot) as SplitLink[]).map((link) => {
++    const places = new Map(link.order?.map((key, index) => [listedKey(key), index]));
++    const placeOf = ({ key }: { key: string }) => places.get(key) ?? places.size;
++    return {
++      ...link,
++      members: link.members
++        .map((member) => ({ ...member, key: listedKey(member.key) }))
++        .toSorted((a, b) => placeOf(a) - placeOf(b)),
++    };
++  });
++}
++
++/** The box's threads after `key` takes the place of `over`. Null when that changes nothing. */
++export function moveInSplitBox(
++  box: readonly string[],
++  key: string,
++  over: string,
++): readonly string[] | null {
++  const from = box.indexOf(key);
++  const to = box.indexOf(over);
++  return from < 0 || to < 0 || from === to ? null : box.toSpliced(from, 1).toSpliced(to, 0, key);
+ }
+ 
+-/** Moves each group's threads up to its first one in the list, in panel order. */
++/** Moves each group's threads up to its first one in the list, in the group's order. */
+ export function clusterSplitLinks<T>(
+   items: readonly T[],
+   links: readonly SplitLink[],
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index dc402f0412f..fe57933a3eb 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -351,6 +351,8 @@ export interface SplitLink {
+   readonly shown: boolean;
+   /** Where the group's panels sit side by side. Empty with fewer than two. */
+   readonly cells: readonly SplitCell[];
++  /** The thread keys the user sorted, first to last. Any other thread lists after them. */
++  readonly order?: readonly string[];
+   /** Thread keys, panels first, each with its color and which of the cells it has. */
+   readonly members: ReadonlyArray<{
+     readonly key: string;
+@@ -359,11 +361,36 @@ export interface SplitLink {
+   }>;
+ }
+ 
++const orderStorageKey = "t3code:split-workspace-order:v1";
++const orderSchema = Schema.Record(Schema.String, Schema.Array(Schema.String));
++type SplitOrder = typeof orderSchema.Type;
++const NO_ORDER: SplitOrder = {};
++let liveOrder: SplitOrder | undefined;
++
++const readSplitOrder = (): SplitOrder =>
++  liveOrder ?? readLocalStorageValue(orderStorageKey, NO_ORDER, orderSchema);
++
++/** Saves the order a group's threads list in. Its panels stay where they are. */
++export function saveSplitOrder(groupId: string, keys: readonly string[]) {
++  const saved = new Set(readSplitGroups().map((group) => group.groupId));
++  liveOrder = Object.fromEntries([
++    ...Object.entries(readSplitOrder()).filter(([id]) => id !== groupId && saved.has(id)),
++    [groupId, keys],
++  ]);
++  try {
++    setLocalStorageItem(orderStorageKey, liveOrder, orderSchema);
++  } catch {
++    // As for the groups: the order still works until the window closes.
++  }
++  for (const listener of layoutListeners) listener();
++}
++
+ function subscribeSplitGroups(listener: () => void) {
+   // Windows share the groups, so take over what another one saved.
+   const adopt = (event: StorageEvent) => {
+-    if (event.key !== groupsStorageKey) return;
+-    liveGroups = undefined;
++    if (event.key === groupsStorageKey) liveGroups = undefined;
++    else if (event.key === orderStorageKey) liveOrder = undefined;
++    else return;
+     listener();
+   };
+   window.addEventListener("storage", adopt);
+@@ -399,6 +426,7 @@ export function useCollapsedSplitGroups() {
+ export function useSplitLinksSnapshot(): string {
+   return useSyncExternalStore(subscribeSplitGroups, () => {
+     const { panes } = readSplitLayout();
++    const orders = readSplitOrder();
+     const links: SplitLink[] = readSplitGroups().map((group) => {
+       const tree = group.panes.length > 1 ? layoutSplitTree(group) : null;
+       const order = tree ? splitTreePanes(tree) : [];
+@@ -409,6 +437,7 @@ export function useSplitLinksSnapshot(): string {
+       };
+       return {
+         groupId: group.groupId!,
++        order: orders[group.groupId!] ?? [],
+         shown: panes.some((pane) => findSplitMember(group, splitTargetKey(pane.target))),
+         cells: tree ? sketchSplitTree(tree) : [],
+         members: splitMembers(group).map(({ target, color }) => ({
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index 0aa315d414f..21c6bb46fed 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -209,6 +209,45 @@ test(
+     expect(await groupOf(loner.threadId)).toEqual(three);
+     await expect.poll(marked).toEqual(["Alpha", "Bravo", "Charlie", "Delta"]);
+     await app.screenshot("split-groups-dragged-in");
++    // Dragging a thread inside its box sorts the group. The header and the panels stay put.
++    const headerTop = (threadId: string) =>
++      browser.evaluate((id) => {
++        const link = document
++          .querySelector(`[data-sidebar-row$=":${id}"]`)!
++          .closest("[data-thread-item]")!;
++        let item: Element | null = link;
++        while (item && !item.querySelector('[data-sidebar-row^="split:"]'))
++          item = item.previousElementSibling;
++        return item!.querySelector('[data-sidebar-row^="split:"]')!.getBoundingClientRect().top;
++      }, threadId);
++    const listed = async () =>
++      (await boxes()).map(([id]) => id).filter((id) => id !== undefined && three.includes(id));
++    const sortTo = async (from: string, to: string, name: string) => {
++      await browser.evaluate(async () => {
++        await Promise.allSettled(document.getAnimations().map((item) => item.finished));
++        return null;
++      });
++      const start = await middle(rowSelector(from));
++      await browser.mouse.move(start.x, start.y);
++      await browser.mouse.down();
++      await browser.mouse.move(start.x, start.y + 8);
++      const lifted = await middle(rowSelector(from));
++      const end = await middle(rowSelector(to));
++      const headerAt = await headerTop(from);
++      for (let step = 1; step <= 10; step += 1)
++        await browser.mouse.move(start.x, start.y + 8 + ((end.y - lifted.y) * step) / 10);
++      await app.screenshot(name);
++      expect(await headerTop(from)).toBeCloseTo(headerAt, 0);
++      await browser.mouse.up();
++    };
++    await sortTo(loner.threadId, alpha.threadId, "split-groups-sort-up");
++    await expect.poll(listed).toEqual([loner.threadId, alpha.threadId, bravo.threadId]);
++    expect(await titles()).toEqual(["Alpha", "Bravo"]);
++    await browser.reload();
++    await expect(browser.locator("[data-split-link]")).toHaveCount(5);
++    expect(await listed()).toEqual([loner.threadId, alpha.threadId, bravo.threadId]);
++    await sortTo(loner.threadId, bravo.threadId, "split-groups-sort-down");
++    await expect.poll(listed).toEqual([alpha.threadId, bravo.threadId, loner.threadId]);
+     await browser.emulateMedia({ colorScheme: "dark" });
+     await app.screenshot("split-groups-dark");
+     await browser.emulateMedia({ colorScheme: "light" });

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cebeuq <144513033+cebeuq@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 19:34:19 -0800
-Subject: [PATCH 14/19] Show the load of every connected computer in the
+Subject: [PATCH 14/20] Show the load of every connected computer in the
  sidebar
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

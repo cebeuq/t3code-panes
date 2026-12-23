@@ -12,7 +12,7 @@ its own **View → Use Custom Frontend…** option, and going back takes one cli
 
 - **Split panels.** Up to four chats side by side. Drag the dots to move a panel, or the bar beside them to move the app window.
 - **Colors.** Each panel has its own color on its outline, send button and sidebar row.
-- **Groups.** Chats opened together become one foldable group in the sidebar. Drag chats in, right-click → Ungroup to take one out.
+- **Groups.** Chats opened together become one foldable group in the sidebar. Drag chats in, right-click → Ungroup to take one out. Drag a chat inside its group to reorder it.
 - **Speed.** Tokens per second beside each send button, live and for the last turn.
 - **Step times.** Every tool shows how long it has been running, or how long it took. Thinking shows output tokens.
 - **Computers.** CPU and memory graphs for every connected computer, at the bottom of the sidebar. Click one for disks.
