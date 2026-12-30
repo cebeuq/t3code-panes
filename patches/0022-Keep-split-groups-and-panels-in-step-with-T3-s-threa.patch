@@ -1,0 +1,1112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:10:39 -0600
+Subject: [PATCH 22/33] Keep split groups and panels in step with T3's thread
+ groups
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.tsx           |   5 +-
+ apps/web/src/components/SplitGroupSync.tsx    | 132 ++++++++
+ apps/web/src/components/ThreadGroupDialog.tsx |   7 +-
+ .../components/sidebar/SidebarSplitBlock.tsx  |   8 +-
+ .../components/sidebar/SidebarSplitHeader.tsx |   8 +-
+ apps/web/src/routes/_chat.tsx                 |   2 +
+ apps/web/src/splitGroupSync.test.ts           | 212 ++++++++++++
+ apps/web/src/splitGroupSync.ts                | 315 ++++++++++++++++++
+ apps/web/src/splitWorkspace.ts                |  35 +-
+ scripts/scenarios/split-group-sync.e2e.ts     | 144 ++++++++
+ 10 files changed, 851 insertions(+), 17 deletions(-)
+ create mode 100644 apps/web/src/components/SplitGroupSync.tsx
+ create mode 100644 apps/web/src/splitGroupSync.test.ts
+ create mode 100644 apps/web/src/splitGroupSync.ts
+ create mode 100644 scripts/scenarios/split-group-sync.e2e.ts
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 18161b71ea2..8e032886d30 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -174,6 +174,7 @@ import {
+   splitRowLinks,
+ } from "./sidebar/splitLinks";
+ import { SidebarSplitBlock } from "./sidebar/SidebarSplitBlock";
++import { withoutBoxedGroups, withThreadGroup } from "../splitGroupSync";
+ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+ import { useLocalStorage } from "../hooks/useLocalStorage";
+ import {
+@@ -1295,7 +1296,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const isSearchingThreads = threadSearchQuery.trim().length > 0;
+   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
+   const showThreadList = !isSearchingThreads && !showRecentSearches;
+-  const allThreads = useQuietThreadShells(isSearchingThreads);
++  const allThreads = withoutBoxedGroups(useQuietThreadShells(isSearchingThreads), splitLinks);
+   const threads =
+     excludedEnvironmentIds.size === 0
+       ? allThreads
+@@ -3094,7 +3095,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+             input: {
+               threadId: activeThread.id,
+               group: group.to,
+-              expectedGroup: activeThread.group ?? null,
++              expectedGroup: withThreadGroup(activeThread).group ?? null,
+             },
+           }),
+           gt`Failed to update the thread group`,
+diff --git a/apps/web/src/components/SplitGroupSync.tsx b/apps/web/src/components/SplitGroupSync.tsx
+new file mode 100644
+index 00000000000..45c5f8e1743
+--- /dev/null
++++ b/apps/web/src/components/SplitGroupSync.tsx
+@@ -0,0 +1,132 @@
++import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
++import { useAtomValue } from "@effect/atom-react";
++import { isListedThreadLineage, type ThreadGroup } from "@t3tools/contracts";
++import * as Schema from "effect/Schema";
++import { Atom } from "effect/reactivity";
++import { useGT } from "gt-react";
++import { useEffect, useRef } from "react";
++
++import { readLocalStorageValue, writeLocalStorageValue } from "../hooks/useLocalStorage";
++import { useStableCallback } from "../hooks/useStableCallback";
++import { appAtomRegistry } from "../rpc/atomRegistry";
++import {
++  splitGroupLabels,
++  type SplitGroupPush,
++  type SplitGroupSent,
++  type SplitSyncMarks,
++  type SyncedThread,
++  syncSplitGroups,
++} from "../splitGroupSync";
++import { readSplitGroups, replaceSplitGroups, subscribeSplitGroups } from "../splitWorkspace";
++import { serverEnvironment } from "../state/server";
++import { environmentThreadShells, threadEnvironment } from "../state/threads";
++import { useOrchestrationCommand } from "../state/use-orchestration-command";
++import { toastManager } from "./ui/toast";
++
++const marksKey = "t3code:split-workspace-synced:v1";
++const marksSchema = Schema.Record(
++  Schema.String,
++  Schema.Struct({ server: Schema.String, local: Schema.String }),
++);
++const NO_MARKS: SplitSyncMarks = {};
++
++/** The threads whose machine has Thread groups on. Others keep their split group in this app only. */
++const syncedThreadsAtom = Atom.make((get): readonly SyncedThread[] =>
++  get(environmentThreadShells.threadShellsAtom)
++    .filter(
++      (thread) =>
++        get(serverEnvironment.threadGroupsEnabledAtom(thread.environmentId)) &&
++        isListedThreadLineage(thread.lineage) &&
++        thread.delegatedFrom === null &&
++        thread.workflowRun === null,
++    )
++    .map((thread) => {
++      const threadRef = scopeThreadRef(thread.environmentId, thread.id);
++      return {
++        key: scopedThreadKey(threadRef),
++        target: { kind: "server", threadRef },
++        title: thread.title,
++        group: thread.group ?? null,
++      };
++    }),
++);
++
++const splitGroupLabelsAtom = Atom.make((get) =>
++  JSON.stringify([...splitGroupLabels(get(syncedThreadsAtom))]),
++);
++
++/** The name and icon a split group has on the servers. */
++export function useSplitGroupLabel(
++  groupId: string,
++): Pick<ThreadGroup, "name" | "icon"> | undefined {
++  const labels = useAtomValue(splitGroupLabelsAtom);
++  return new Map<string, Pick<ThreadGroup, "name" | "icon">>(JSON.parse(labels)).get(groupId);
++}
++
++interface Sent extends SplitGroupSent {
++  readonly group: ThreadGroup | null;
++}
++
++/** Keeps the split groups saved in this app and the servers' thread groups the same. */
++export function SplitGroupSync() {
++  const gt = useGT();
++  const setGroup = useOrchestrationCommand(threadEnvironment.setGroup, { reportFailure: false });
++  const waiting = useRef(new Map<string, Sent>());
++
++  const send = async ({ thread, group }: SplitGroupPush) => {
++    const earlier = waiting.current.get(thread.key);
++    const expectedGroup = earlier ? earlier.group : thread.group;
++    const sent: Sent = {
++      from: [...(earlier ? [...earlier.from, earlier.to] : []), thread.group?.id ?? ""],
++      to: group?.id ?? "",
++      group,
++    };
++    waiting.current.set(thread.key, sent);
++    const { environmentId, threadId } = thread.target.threadRef;
++    const result = await setGroup({ environmentId, input: { threadId, group, expectedGroup } });
++    if (result._tag !== "Failure" || waiting.current.get(thread.key) !== sent) return;
++    waiting.current.delete(thread.key);
++    toastManager.add({
++      type: "error",
++      title: gt`Some threads could not be updated`,
++      description: gt`Check the connection and try again.`,
++    });
++    // Saving again starts a sync, which now takes the group the server still has.
++    replaceSplitGroups(readSplitGroups());
++  };
++
++  const sync = useStableCallback(() => {
++    const threads = appAtomRegistry.get(syncedThreadsAtom);
++    for (const { key, group } of threads) {
++      if (waiting.current.get(key)?.to === (group?.id ?? "")) waiting.current.delete(key);
++    }
++    const groups = readSplitGroups();
++    const marks = readLocalStorageValue(marksKey, NO_MARKS, marksSchema);
++    const next = syncSplitGroups({ groups, threads, marks, waiting: waiting.current });
++    if (JSON.stringify(next.marks) !== JSON.stringify(marks))
++      writeLocalStorageValue(marksKey, next.marks, NO_MARKS, marksSchema);
++    for (const push of next.pushes) void send(push);
++    if (next.groups !== groups) replaceSplitGroups(next.groups);
++  });
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- carries group changes between the servers' threads and this app's saved layouts, both outside React
++  useEffect(() => {
++    let queued = false;
++    // A drag saves the group before the panels on screen follow, so read both once they agree.
++    const queue = () => {
++      if (queued) return;
++      queued = true;
++      setTimeout(() => {
++        queued = false;
++        sync();
++      });
++    };
++    const stopThreads = appAtomRegistry.subscribe(syncedThreadsAtom, queue, { immediate: true });
++    const stopGroups = subscribeSplitGroups(queue);
++    return () => {
++      stopThreads();
++      stopGroups();
++    };
++  }, [sync]);
++  return null;
++}
+diff --git a/apps/web/src/components/ThreadGroupDialog.tsx b/apps/web/src/components/ThreadGroupDialog.tsx
+index 42c0d339bdb..f918a93ede7 100644
+--- a/apps/web/src/components/ThreadGroupDialog.tsx
++++ b/apps/web/src/components/ThreadGroupDialog.tsx
+@@ -13,6 +13,7 @@ import { lazy, Suspense, useState } from "react";
+ import { create } from "zustand";
+ 
+ import { appAtomRegistry } from "../rpc/atomRegistry";
++import { withThreadGroup } from "../splitGroupSync";
+ import { readEnvironmentThreadGroupsEnabled, readThreadShells } from "../state/entities";
+ import { environmentThreadShells, threadEnvironment } from "../state/threads";
+ import { useOrchestrationCommand } from "../state/use-orchestration-command";
+@@ -93,7 +94,11 @@ export function useSetThreadGroups() {
+       changes.map(({ thread, group }) =>
+         setGroup({
+           environmentId: thread.environmentId,
+-          input: { threadId: thread.id, group, expectedGroup: thread.group ?? null },
++          input: {
++            threadId: thread.id,
++            group,
++            expectedGroup: withThreadGroup(thread).group ?? null,
++          },
+         }),
+       ),
+     );
+diff --git a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+index 4190c04ba4b..f42309a7b1d 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+@@ -8,6 +8,8 @@ import type { ReactNode } from "react";
+ import { cn } from "~/lib/utils";
+ import { useUiStateStore } from "../../uiStateStore";
+ import { animateSidebarLayoutChanges } from "../Sidebar.logic";
++import { ThreadGroupIcon } from "../ProjectFavicon";
++import { useSplitGroupLabel } from "../SplitGroupSync";
+ import { SPLIT_HEADER_CLASS_NAME } from "./SidebarSplitHeader";
+ import { resolveHeadingStatus } from "./SidebarThreadGroup";
+ import {
+@@ -29,6 +31,7 @@ export function SidebarSplitBlock(props: {
+   onToggle: (groupId: string) => void;
+ }): ReactNode {
+   const gt = useGT();
++  const label = useSplitGroupLabel(props.groupId);
+   const { setNodeRef, transform, transition } = useSortable({
+     id: props.sortableId,
+     disabled: SIDEBAR_SORTABLE_DRAG_DISABLED,
+@@ -77,7 +80,10 @@ export function SidebarSplitBlock(props: {
+         )}
+       >
+         <ChevronDownIcon className="size-3 shrink-0 -rotate-90 text-icon-muted" />
+-        <span className="line-clamp-2 min-w-0 flex-1">{titles}</span>
++        {label?.icon ? <ThreadGroupIcon icon={label.icon} className="size-4 shrink-0" /> : null}
++        <span className="line-clamp-2 min-w-0 flex-1" dir="auto">
++          {label?.name ?? titles}
++        </span>
+         {status ? (
+           <span className="shrink-0">
+             <TopStatusIcon
+diff --git a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+index dbb777bcee1..d1b743db97a 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+@@ -3,6 +3,8 @@ import { ChevronDownIcon } from "lucide-react";
+ import type { CSSProperties } from "react";
+ 
+ import { cn } from "~/lib/utils";
++import { ThreadGroupIcon } from "../ProjectFavicon";
++import { useSplitGroupLabel } from "../SplitGroupSync";
+ 
+ export const SPLIT_HEADER_CLASS_NAME =
+   "flex w-full cursor-pointer items-center gap-2 rounded-md ps-2.5 pe-2.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+@@ -19,6 +21,7 @@ export function SidebarSplitHeader(props: {
+   onToggle: (groupId: string) => void;
+ }) {
+   const gt = useGT();
++  const label = useSplitGroupLabel(props.groupId);
+   return (
+     <button
+       type="button"
+@@ -40,7 +43,10 @@ export function SidebarSplitHeader(props: {
+       )}
+     >
+       <ChevronDownIcon className="size-3 shrink-0 text-icon-muted" />
+-      <span className="min-w-0 flex-1 truncate">{gt`Group`}</span>
++      {label?.icon ? <ThreadGroupIcon icon={label.icon} className="size-3.5 shrink-0" /> : null}
++      <span className="min-w-0 flex-1 truncate" dir="auto">
++        {label?.name ?? gt`Group`}
++      </span>
+       <span className="font-normal tabular-nums">{props.count}</span>
+     </button>
+   );
+diff --git a/apps/web/src/routes/_chat.tsx b/apps/web/src/routes/_chat.tsx
+index 7a936f91203..ccae7505979 100644
+--- a/apps/web/src/routes/_chat.tsx
++++ b/apps/web/src/routes/_chat.tsx
+@@ -1,6 +1,7 @@
+ import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+ 
+ import { SplitWorkspace } from "../components/chat/SplitWorkspace";
++import { SplitGroupSync } from "../components/SplitGroupSync";
+ import { useSplitWorkspacePreference } from "../splitWorkspace";
+ import { ThreadRouteView } from "../components/ThreadRouteView";
+ import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
+@@ -32,6 +33,7 @@ function ChatRouteLayout() {
+         <Outlet />
+       )}
+       {modalOpen ? <Outlet /> : null}
++      {splitWorkspace ? <SplitGroupSync /> : null}
+       <GlobalVoiceInputIndicator hidden={modalOpen} />
+     </>
+   );
+diff --git a/apps/web/src/splitGroupSync.test.ts b/apps/web/src/splitGroupSync.test.ts
+new file mode 100644
+index 00000000000..014dde7939f
+--- /dev/null
++++ b/apps/web/src/splitGroupSync.test.ts
+@@ -0,0 +1,212 @@
++import { EnvironmentId, ThreadId } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  splitThreadIds,
++  type SplitGroupSent,
++  type SplitSyncMarks,
++  type SyncedThread,
++  syncSplitGroups,
++} from "./splitGroupSync";
++import {
++  closeSplitPane,
++  emptySplitLayout,
++  openSplitPane,
++  recordSplitGroup,
++  removeSplitMember,
++  type SplitLayout,
++  splitMembers,
++  splitTargetKey,
++} from "./splitWorkspace";
++import type { ThreadRouteTarget } from "./threadRoutes";
++
++const same = (target: ThreadRouteTarget) => target;
++const target = (id: string) => ({
++  kind: "server" as const,
++  threadRef: { environmentId: EnvironmentId.make("k1"), threadId: ThreadId.make(id) },
++});
++const key = (id: string) => splitTargetKey(target(id));
++const thread = (id: string, group: string | null = null): SyncedThread => ({
++  key: key(id),
++  target: target(id),
++  title: `Title ${id}`,
++  group: group === null ? null : { id: group, name: "Team" },
++});
++const idsOf = (layout: Pick<SplitLayout, "panes">) =>
++  layout.panes.map(({ target: own }) => (own.kind === "server" ? own.threadRef.threadId : ""));
++const shape = (groups: readonly SplitLayout[]) =>
++  groups.map((group) => ({
++    id: group.groupId,
++    sets: [group, ...(group.sets ?? [])]
++      .map((set) => idsOf(set).toSorted())
++      .filter((set) => set.length > 1),
++    all: splitMembers(group)
++      .map(({ target: own }) => (own.kind === "server" ? String(own.threadRef.threadId) : ""))
++      .toSorted(),
++  }));
++
++/** An app and its server: `sync` runs until neither changes. */
++function world(threads: SyncedThread[], groups: readonly SplitLayout[] = []) {
++  const state = { threads, groups, marks: {} as SplitSyncMarks, sent: 0 };
++  const waiting = new Map<string, SplitGroupSent>();
++  return {
++    state,
++    waiting,
++    sync(options?: { readonly slow?: boolean }) {
++      for (let round = 0; round < 5; round += 1) {
++        const next = syncSplitGroups({ ...state, waiting });
++        state.groups = next.groups;
++        state.marks = next.marks;
++        state.sent += next.pushes.length;
++        for (const push of next.pushes) {
++          const to = push.group?.id ?? "";
++          if (options?.slow) {
++            waiting.set(push.thread.key, { from: [push.thread.group?.id ?? ""], to });
++          } else {
++            state.threads = state.threads.map((own) =>
++              own.key === push.thread.key ? { ...own, group: push.group } : own,
++            );
++          }
++        }
++        if (next.pushes.length === 0) return;
++      }
++      throw new Error("The two sides keep changing each other");
++    },
++    server(id: string, group: string | null) {
++      state.threads = state.threads.map((own) => (own.key === key(id) ? thread(id, group) : own));
++    },
++    serverIds: () =>
++      Object.fromEntries(
++        state.threads.map((own) => [own.target.threadRef.threadId, own.group?.id ?? null]),
++      ),
++  };
++}
++
++const sideBySide = (...ids: string[]) =>
++  ids.reduce<SplitLayout>(
++    (layout, id) => openSplitPane(layout, target(id), same),
++    emptySplitLayout,
++  );
++
++describe("split groups on the servers", () => {
++  it("draws the groups and panels an agent sets", () => {
++    const app = world([
++      thread("lead", "team"),
++      thread("a", "team--p1"),
++      thread("b", "team--p1"),
++      thread("c", "team--p2"),
++      thread("d", "team--p2"),
++      thread("other"),
++    ]);
++    app.sync();
++    expect(shape(app.state.groups)).toEqual([
++      {
++        id: "team",
++        sets: expect.arrayContaining([
++          ["a", "b"],
++          ["c", "d"],
++        ]),
++        all: ["a", "b", "c", "d", "lead"],
++      },
++    ]);
++    expect(app.state.sent).toBe(0);
++
++    app.server("c", "team--p1");
++    app.sync();
++    expect(shape(app.state.groups)[0]!.sets).toEqual([["a", "b", "c"]]);
++    app.server("b", null);
++    app.sync();
++    expect(shape(app.state.groups)).toEqual([
++      { id: "team", sets: [["a", "c"]], all: ["a", "c", "d", "lead"] },
++    ]);
++    expect(app.state.sent).toBe(0);
++  });
++
++  it("waits for a second thread before it draws a group", () => {
++    const app = world([thread("a", "team"), thread("b")]);
++    app.sync();
++    expect(app.state.groups).toEqual([]);
++    app.server("b", "team");
++    app.sync();
++    expect(shape(app.state.groups)).toEqual([{ id: "team", sets: [], all: ["a", "b"] }]);
++    expect(app.state.sent).toBe(0);
++  });
++
++  it("keeps a fifth panel's thread in the group without changing the server", () => {
++    const ids = ["a", "b", "c", "d", "e"];
++    const app = world(ids.map((id) => thread(id, "team--p1")));
++    app.sync();
++    expect(shape(app.state.groups)[0]!.sets[0]).toHaveLength(4);
++    expect(shape(app.state.groups)[0]!.all).toEqual(ids);
++    app.sync();
++    expect(app.state.sent).toBe(0);
++  });
++
++  it("sends groups made in the app, with one set for each row of panels", () => {
++    const layout = sideBySide("a", "b", "c");
++    const app = world([thread("a"), thread("b"), thread("c")], [layout]);
++    app.sync();
++    const id = layout.groupId!;
++    expect(app.serverIds()).toEqual({ a: `${id}--p1`, b: `${id}--p1`, c: `${id}--p1` });
++    expect(app.state.threads[1]!.group!.name).toBe("Title a · panes 1");
++
++    app.state.groups = [closeSplitPane(app.state.groups[0]!, app.state.groups[0]!.panes[2]!.id)];
++    app.sync();
++    expect(app.serverIds()).toEqual({ a: `${id}--p1`, b: `${id}--p1`, c: id });
++    expect(app.state.threads[2]!.group!.name).toBe("Title a");
++
++    app.state.groups = [removeSplitMember(app.state.groups[0]!, key("c"))];
++    app.sync();
++    expect(app.serverIds()).toEqual({ a: `${id}--p1`, b: `${id}--p1`, c: null });
++  });
++
++  it("does not undo a change the server has not shown yet, and gives up one it refused", () => {
++    const layout = sideBySide("a", "b");
++    const app = world([thread("a"), thread("b")], [layout]);
++    app.sync({ slow: true });
++    app.sync({ slow: true });
++    expect(app.state.groups).toEqual([layout]);
++    expect(app.state.sent).toBe(2);
++
++    app.waiting.clear();
++    app.sync();
++    expect(app.state.groups).toEqual([]);
++    expect(app.state.sent).toBe(2);
++  });
++
++  it("follows the server when both sides changed", () => {
++    const app = world([
++      thread("a", "one"),
++      thread("b", "one"),
++      thread("c", "two"),
++      thread("d", "two"),
++    ]);
++    app.sync();
++    app.state.groups = app.state.groups.flatMap((group) => {
++      const rest = removeSplitMember(group, key("a"));
++      return splitMembers(rest).length > 1 ? [rest] : [];
++    });
++    app.server("a", "two");
++    app.sync();
++    expect(app.serverIds()).toMatchObject({ a: "two", c: "two", d: "two" });
++    expect(shape(app.state.groups).find(({ id }) => id === "two")!.all).toEqual(["a", "c", "d"]);
++  });
++
++  it("leaves threads from a machine without groups where they are", () => {
++    const layout = sideBySide("mac", "a", "b");
++    const app = world([thread("a"), thread("b")], recordSplitGroup([], layout));
++    app.sync();
++    app.server("b", null);
++    app.sync();
++    expect(shape(app.state.groups)).toEqual([
++      { id: layout.groupId, sets: [["a", "mac"]], all: ["a", "mac"] },
++    ]);
++  });
++
++  it("keeps the number of a set when its threads change", () => {
++    const groups = [sideBySide("a", "b", "c")];
++    const id = groups[0]!.groupId!;
++    const ids = splitThreadIds(groups, (own) => (own === key("c") ? "" : `${id}--p3`));
++    expect([...ids.values()]).toEqual([`${id}--p3`, `${id}--p3`, `${id}--p3`]);
++  });
++});
+diff --git a/apps/web/src/splitGroupSync.ts b/apps/web/src/splitGroupSync.ts
+new file mode 100644
+index 00000000000..3afbe7b5cb8
+--- /dev/null
++++ b/apps/web/src/splitGroupSync.ts
+@@ -0,0 +1,315 @@
++import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import { threadGroupName } from "@t3tools/client-runtime/state/thread-groups";
++import type { ThreadGroup } from "@t3tools/contracts";
++
++import {
++  addSplitMember,
++  closeSplitPane,
++  emptySplitLayout,
++  joinSplitGroup,
++  MAX_SPLIT_PANES,
++  openSplitPane,
++  removeSplitMember,
++  showSplitSet,
++  splitColorsOf,
++  type SplitLayout,
++  type SplitLink,
++  splitMembers,
++  type SplitSet,
++  splitSetOf,
++  splitTargetKey,
++} from "./splitWorkspace";
++import type { ThreadRouteTarget } from "./threadRoutes";
++
++/**
++ * A split group is a T3 thread group. Threads side by side share an id that ends in `--p1`, `--p2`
++ * and so on, so an agent sets both the group and its panels with T3's own group tool, and T3's
++ * stock clients show each set as a group.
++ */
++const SET_ID = /^(.+)--p([1-9]\d?)$/;
++const SET_NAME = / · panes \d+$/;
++
++export function parseSplitGroupId(id: string): { groupId: string; set: number | null } {
++  const match = SET_ID.exec(id);
++  return match ? { groupId: match[1]!, set: Number(match[2]) } : { groupId: id, set: null };
++}
++
++const splitGroupThreadId = (groupId: string, set: number | null) =>
++  set === null ? groupId : `${groupId}--p${set}`;
++
++export interface SyncedThread {
++  readonly key: string;
++  readonly target: Extract<ThreadRouteTarget, { kind: "server" }>;
++  readonly title: string;
++  readonly group: ThreadGroup | null;
++}
++
++/** What each side last agreed on, by thread key. An empty id means no group. */
++export type SplitSyncMarks = Readonly<
++  Record<string, { readonly server: string; readonly local: string }>
++>;
++
++export interface SplitGroupPush {
++  readonly thread: SyncedThread;
++  readonly group: ThreadGroup | null;
++}
++
++export interface SplitGroupSent {
++  /** The ids the server may still show on the way to `to`. */
++  readonly from: readonly string[];
++  readonly to: string;
++}
++
++const NO_MARK = { server: "", local: "" };
++const same = (target: ThreadRouteTarget) => target;
++const serverKeys = (set: Pick<SplitSet, "panes">) =>
++  set.panes.flatMap(({ target }) => (target.kind === "server" ? [splitTargetKey(target)] : []));
++
++/** The group id each saved thread should have on its server. `idOf` keeps the numbers sets have. */
++export function splitThreadIds(
++  groups: readonly SplitLayout[],
++  idOf: (key: string) => string,
++): ReadonlyMap<string, string> {
++  const ids = new Map<string, string>();
++  for (const group of groups) {
++    const groupId = group.groupId!;
++    const keys = splitMembers(group).flatMap(({ target }) =>
++      target.kind === "server" ? [splitTargetKey(target)] : [],
++    );
++    if (keys.length < 2) continue;
++    for (const key of keys) ids.set(key, groupId);
++    const sets = [splitSetOf(group), ...(group.sets ?? [])]
++      .map(serverKeys)
++      .filter((panes) => panes.length > 1);
++    const used = new Set<number>();
++    const numbers = sets.map((panes) => {
++      const votes = new Map<number, number>();
++      for (const key of panes) {
++        const own = parseSplitGroupId(idOf(key));
++        if (own.groupId === groupId && own.set !== null)
++          votes.set(own.set, (votes.get(own.set) ?? 0) + 1);
++      }
++      const [best] = [...votes].filter(([set]) => !used.has(set)).toSorted((a, b) => b[1] - a[1]);
++      if (best) used.add(best[0]);
++      return best?.[0];
++    });
++    sets.forEach((panes, index) => {
++      let set = numbers[index];
++      if (set === undefined) {
++        set = 1;
++        while (used.has(set)) set += 1;
++        used.add(set);
++      }
++      for (const key of panes) ids.set(key, splitGroupThreadId(groupId, set));
++    });
++  }
++  return ids;
++}
++
++/** Opens a panel for a member beside `mate`, in the group's saved layout only. */
++function sitBeside(group: SplitLayout, mate: SyncedThread, thread: SyncedThread): SplitLayout {
++  const shown = group.panes.length > 1 ? splitTargetKey(group.panes[0]!.target) : null;
++  const beside = showSplitSet(group, mate.key, same);
++  const inSet =
++    beside.panes.length > 1 &&
++    beside.panes.some((pane) => splitTargetKey(pane.target) === mate.key);
++  if (inSet && beside.panes.length >= MAX_SPLIT_PANES) return group;
++  const alone = { id: mate.key, target: mate.target };
++  const base = inSet
++    ? beside
++    : joinSplitGroup(
++        { ...emptySplitLayout, panes: [alone], active: alone.id },
++        thread.target,
++        same,
++        [group],
++      );
++  const { active } = base;
++  const next = { ...openSplitPane(base, thread.target, same), active };
++  return shown === null ? next : showSplitSet(next, shown, same);
++}
++
++/** Closes a member's panel in the group's saved layout. It stays in the group. */
++function standAlone(group: SplitLayout, key: string): SplitLayout {
++  const inUse = group.panes.find(({ target }) => splitTargetKey(target) !== key);
++  const at = showSplitSet(group, key, same);
++  const pane = at.panes.find(({ target }) => splitTargetKey(target) === key);
++  if (!pane || at.panes.length < 2) return group;
++  const next = closeSplitPane(at, pane.id);
++  return inUse ? showSplitSet(next, splitTargetKey(inUse.target), same) : next;
++}
++
++function placeThread(
++  groups: readonly SplitLayout[],
++  thread: SyncedThread,
++  threads: ReadonlyMap<string, SyncedThread>,
++  idOf: (key: string) => string,
++): readonly SplitLayout[] {
++  const { key } = thread;
++  const id = thread.group?.id ?? "";
++  const { groupId, set } = parseSplitGroupId(id);
++  const left = groups.flatMap((group) => {
++    if (group.groupId === groupId) return [standAlone(group, key)];
++    if (!splitMembers(group).some(({ target }) => splitTargetKey(target) === key)) return [group];
++    const rest = removeSplitMember(group, key);
++    return splitMembers(rest).length > 1 ? [rest] : [];
++  });
++  if (id === "") return left;
++  const mates = [...threads.values()].filter(
++    (other) => other !== thread && parseSplitGroupId(idOf(other.key)).groupId === groupId,
++  );
++  const colors = splitColorsOf(left);
++  const saved = left.find((group) => group.groupId === groupId);
++  let next: SplitLayout = saved ?? { ...emptySplitLayout, groupId };
++  if (!saved) for (const mate of mates) next = addSplitMember(next, mate.target, colors);
++  next = addSplitMember(next, thread.target, colors);
++  if (splitMembers(next).length < 2) return left;
++  const members = new Set(splitMembers(next).map(({ target }) => splitTargetKey(target)));
++  const mate =
++    set === null
++      ? undefined
++      : mates.find((other) => idOf(other.key) === id && members.has(other.key));
++  if (mate) next = sitBeside(next, mate, thread);
++  return saved ? left.map((group) => (group === saved ? next : group)) : [...left, next];
++}
++
++/** One name for every thread of a group, from the server or else from its first thread. */
++export function splitGroupLabels(
++  threads: Iterable<SyncedThread>,
++): ReadonlyMap<string, Pick<ThreadGroup, "name" | "icon">> {
++  const labels = new Map<string, { name: string; icon?: ThreadGroup["icon"]; whole: boolean }>();
++  for (const { group } of threads) {
++    if (!group) continue;
++    const { groupId, set } = parseSplitGroupId(group.id);
++    const known = labels.get(groupId);
++    const whole = set === null;
++    const icon = known?.icon ?? group.icon;
++    labels.set(groupId, {
++      name: known && (known.whole || !whole) ? known.name : group.name.replace(SET_NAME, ""),
++      whole: whole || known?.whole === true,
++      ...(icon ? { icon } : {}),
++    });
++  }
++  return new Map(
++    [...labels].map(([id, { name, icon }]) => [id, { name, ...(icon ? { icon } : {}) }]),
++  );
++}
++
++/**
++ * Brings the saved groups and the servers' groups together. A change on one side since `marks`
++ * goes to the other, and the server wins when both changed. `waiting` holds the ids that were sent
++ * and that the server has not shown yet.
++ */
++export function syncSplitGroups(input: {
++  readonly groups: readonly SplitLayout[];
++  readonly threads: readonly SyncedThread[];
++  readonly marks: SplitSyncMarks;
++  readonly waiting: ReadonlyMap<string, SplitGroupSent>;
++}): {
++  readonly groups: readonly SplitLayout[];
++  readonly marks: SplitSyncMarks;
++  readonly pushes: readonly SplitGroupPush[];
++} {
++  const threads = new Map(input.threads.map((thread) => [thread.key, thread]));
++  const markOf = (key: string) => input.marks[key] ?? NO_MARK;
++  const isWaiting = ({ key, group }: SyncedThread) => {
++    const sent = input.waiting.get(key);
++    const id = group?.id ?? "";
++    return sent !== undefined && sent.to !== id && sent.from.includes(id);
++  };
++  const localIds = splitThreadIds(input.groups, (key) => markOf(key).server);
++  const arrived: SyncedThread[] = [];
++  const pushed = new Set<string>();
++  for (const thread of input.threads) {
++    if (!isWaiting(thread) && (thread.group?.id ?? "") !== markOf(thread.key).server) {
++      if (localIds.get(thread.key) !== thread.group?.id) arrived.push(thread);
++    } else if ((localIds.get(thread.key) ?? "") !== markOf(thread.key).local) {
++      pushed.add(thread.key);
++    }
++  }
++  const isArrival = new Set(arrived.map(({ key }) => key));
++  const serverId = (key: string) => {
++    const thread = threads.get(key);
++    if (!thread) return markOf(key).server;
++    return isWaiting(thread) ? input.waiting.get(key)!.to : (thread.group?.id ?? "");
++  };
++  // A thread that changed here is about to leave the group its server still shows.
++  const placeOf = (key: string) => (pushed.has(key) ? (localIds.get(key) ?? "") : serverId(key));
++  const settled = arrived.reduce<readonly SplitLayout[]>(
++    (groups, thread) => placeThread(groups, thread, threads, placeOf),
++    input.groups,
++  );
++  const ids = splitThreadIds(settled, serverId);
++  const labels = splitGroupLabels(input.threads);
++  const made = new Map<string, string>();
++  const nameOf = (groupId: string) => {
++    const known = labels.get(groupId)?.name ?? made.get(groupId);
++    if (known !== undefined) return known;
++    const group = settled.find((candidate) => candidate.groupId === groupId);
++    const first = group
++      ? splitMembers(group).flatMap(({ target }) => threads.get(splitTargetKey(target)) ?? [])[0]
++      : undefined;
++    const name = threadGroupName(first?.title ?? "") ?? "Group";
++    made.set(groupId, name);
++    return name;
++  };
++  const marks: Record<string, { server: string; local: string }> = { ...input.marks };
++  const pushes: SplitGroupPush[] = [];
++  for (const thread of input.threads) {
++    const { key } = thread;
++    const id = ids.get(key) ?? "";
++    const from = thread.group?.id ?? "";
++    let server = serverId(key);
++    if (pushed.has(key) && !isArrival.has(key) && id !== server) {
++      const { groupId, set } = parseSplitGroupId(id);
++      const icon = labels.get(groupId)?.icon;
++      pushes.push({
++        thread,
++        group:
++          id === ""
++            ? null
++            : {
++                id,
++                name:
++                  set === null
++                    ? nameOf(groupId)
++                    : `${nameOf(groupId).slice(0, 68).trim()} · panes ${set}`,
++                ...(icon ? { icon } : {}),
++              },
++      });
++      server = id;
++    }
++    if (server === "" && id === "" && from === "") delete marks[key];
++    else marks[key] = { server, local: id };
++  }
++  return { groups: settled, marks, pushes };
++}
++
++const bare = new WeakMap<EnvironmentThreadShell, EnvironmentThreadShell>();
++const whole = new WeakMap<EnvironmentThreadShell, EnvironmentThreadShell>();
++
++/** The threads as the sidebar lists them: one in a split group's box shows no T3 group as well. */
++export function withoutBoxedGroups(
++  threads: readonly EnvironmentThreadShell[],
++  links: readonly SplitLink[],
++): readonly EnvironmentThreadShell[] {
++  if (links.length === 0 || !threads.some((thread) => thread.group)) return threads;
++  const boxed = new Set(links.flatMap((link) => link.members.map(({ key }) => key)));
++  return threads.map((thread) => {
++    if (
++      !thread.group ||
++      !boxed.has(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))
++    )
++      return thread;
++    let copy = bare.get(thread);
++    if (!copy) {
++      copy = { ...thread, group: null };
++      bare.set(thread, copy);
++      whole.set(copy, thread);
++    }
++    return copy;
++  });
++}
++
++/** The thread with the group its server has, for a change that checks it. */
++export const withThreadGroup = (thread: EnvironmentThreadShell) => whole.get(thread) ?? thread;
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index e3da35fd059..f7a9ea090ab 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -89,7 +89,7 @@ const setFields = {
+ };
+ const setSchema = Schema.Struct(setFields);
+ /** Panels that show side by side. */
+-type SplitSet = typeof setSchema.Type;
++export type SplitSet = typeof setSchema.Type;
+ const layoutSchema = Schema.Struct({
+   /** The saved group this layout shows. A group has two or more threads, with open panels or not. */
+   groupId: Schema.optional(Schema.String),
+@@ -122,7 +122,7 @@ type Resolve = (target: ThreadRouteTarget) => ThreadRouteTarget;
+ const unresolved: Resolve = (target) => target;
+ 
+ /** Every thread of the layout's group: its panels in order, its other sets, then the closed ones. */
+-function splitMembers(layout: SplitLayout): readonly {
++export function splitMembers(layout: SplitLayout): readonly {
+   readonly target: ThreadRouteTarget;
+   readonly color?: number | undefined;
+ }[] {
+@@ -136,7 +136,14 @@ function splitMembers(layout: SplitLayout): readonly {
+ const hasPane = (set: SplitSet, key: string, resolve: Resolve) =>
+   set.panes.some(({ target }) => splitTargetKey(resolve(target)) === key);
+ 
+-function setOf({ panes, active, orientation, tree, columns, rows }: SplitLayout): SplitSet {
++export function splitSetOf({
++  panes,
++  active,
++  orientation,
++  tree,
++  columns,
++  rows,
++}: SplitLayout): SplitSet {
+   return { panes, active, orientation, ...(tree ? { tree } : {}), columns, rows };
+ }
+ 
+@@ -165,20 +172,20 @@ function leaveSet(layout: SplitLayout, key: string, resolve: Resolve = unresolve
+     layout,
+     layout.sets.map((set) => {
+       const pane = set.panes.find(({ target }) => splitTargetKey(resolve(target)) === key);
+-      return pane ? setOf(withoutPane({ ...emptySplitLayout, ...set }, pane.id)) : set;
++      return pane ? splitSetOf(withoutPane({ ...emptySplitLayout, ...set }, pane.id)) : set;
+     }),
+   );
+ }
+ 
+ /** Puts the set that holds a thread in use. The one in use before takes its place. */
+-function showSplitSet(layout: SplitLayout, key: string, resolve: Resolve): SplitLayout {
++export function showSplitSet(layout: SplitLayout, key: string, resolve: Resolve): SplitLayout {
+   const next = layout.sets?.find((set) => hasPane(set, key, resolve));
+   if (!next || hasPane(layout, key, resolve)) return layout;
+   const { tree: _tree, ...rest } = layout;
+   return {
+     ...withSets(
+       rest,
+-      layout.sets!.map((set) => (set === next ? setOf(layout) : set)),
++      layout.sets!.map((set) => (set === next ? splitSetOf(layout) : set)),
+     ),
+     ...next,
+   };
+@@ -279,7 +286,7 @@ function restoreSet(set: SplitSet, targets: Set<string>): SplitSet {
+ 
+ export function restoreSplitLayout(layout: SplitLayout): SplitLayout {
+   const targets = new Set<string>();
+-  const shown = restoreSet(setOf(layout), targets);
++  const shown = restoreSet(splitSetOf(layout), targets);
+   const sets = layout.sets?.map((set) => restoreSet(set, targets)) ?? [];
+   const closed = layout.closed?.filter(({ target }) => {
+     const key = splitTargetKey(target);
+@@ -380,7 +387,7 @@ export function moveSplitSet(
+   const taken = splitMembers(to).flatMap((member) => member.color ?? []);
+   const used = splitColorsOf(groups);
+   const moved = {
+-    ...setOf(source),
++    ...splitSetOf(source),
+     panes: source.panes.map((pane) => {
+       const color =
+         pane.color === undefined || taken.includes(pane.color)
+@@ -530,7 +537,7 @@ export function orderSplitGroups(groups: readonly SplitLayout[], order: SplitOrd
+   );
+ }
+ 
+-function subscribeSplitGroups(listener: () => void) {
++export function subscribeSplitGroups(listener: () => void) {
+   // Windows share the groups, so take over what another one saved.
+   const adopt = (event: StorageEvent) => {
+     if (event.key === groupsStorageKey) liveGroups = undefined;
+@@ -573,7 +580,7 @@ export function useSplitLinksSnapshot(): string {
+     const { panes } = readSplitLayout();
+     const orders = readSplitOrder();
+     const links: SplitLink[] = readSplitGroups().map((group) => {
+-      const trees = [setOf(group), ...(group.sets ?? [])].flatMap((set) => {
++      const trees = [splitSetOf(group), ...(group.sets ?? [])].flatMap((set) => {
+         const tree = set.panes.length > 1 ? layoutSplitTree(set) : null;
+         return tree ? [{ tree, panes: set.panes }] : [];
+       });
+@@ -735,7 +742,7 @@ export function joinSplitGroup(
+         },
+       ],
+     },
+-    [setOf(group), ...(group.sets ?? [])].map((set) => ({
++    [splitSetOf(group), ...(group.sets ?? [])].map((set) => ({
+       ...set,
+       panes: set.panes.map((each) => ({ ...each, target: resolve(each.target) })),
+     })),
+@@ -901,7 +908,11 @@ export const SPLIT_GROUPS_EVENT = "t3code:split-groups";
+ export function moveSavedSplitSet(groupId: string, key: string) {
+   const groups = readSplitGroups();
+   const next = moveSplitSet(groups, groupId, key);
+-  if (next === groups) return;
++  if (next !== groups) replaceSplitGroups(next);
++}
++
++/** Saves groups that changed somewhere other than in the panels on screen. */
++export function replaceSplitGroups(next: readonly SplitLayout[]) {
+   storeSplitGroups(next);
+   // The workspace saves what is on screen, so it has to follow.
+   window.dispatchEvent(
+diff --git a/scripts/scenarios/split-group-sync.e2e.ts b/scripts/scenarios/split-group-sync.e2e.ts
+new file mode 100644
+index 00000000000..b33c060bac7
+--- /dev/null
++++ b/scripts/scenarios/split-group-sync.e2e.ts
+@@ -0,0 +1,144 @@
++/// <reference lib="dom" />
++import { CommandId, ThreadId, type ThreadGroup } from "@t3tools/contracts";
++import { expect } from "e2e";
++import * as Effect from "effect/Effect";
++
++import { T3_HOME } from "../e2e.config.ts";
++import { rpcClient, runPromise, test, WEB } from "./t3.ts";
++
++test(
++  "Groups and panels an agent sets show in the sidebar, and the app's own changes reach the server",
++  WEB,
++  async ({ app, browser, screen, t3 }) => {
++    const call = <A>(
++      use: (client: Effect.Success<ReturnType<typeof rpcClient>>) => Effect.Effect<A, unknown>,
++    ) =>
++      runPromise(
++        rpcClient(T3_HOME, app.baseUrl ?? "").pipe(
++          Effect.flatMap(use),
++          Effect.scoped,
++          Effect.orDie,
++        ),
++      );
++    const project = await t3.project("Team project");
++    const make = (title: string) =>
++      t3.thread({ project, title, messages: [`${title} history`], model: "showcase" });
++    const threads = await Promise.all(["Lead", "Ada", "Ben", "Cleo", "Dan"].map(make));
++    const [lead, ada, ben, cleo, dan] = threads.map(({ threadId }) => threadId) as [
++      string,
++      string,
++      string,
++      string,
++      string,
++    ];
++    await call((client) =>
++      client["server.updateSettings"]({ patch: { threadGroupsEnabled: true } }),
++    );
++    let sent = 0;
++    const group = (threadId: string, value: ThreadGroup | null) =>
++      call((client) =>
++        client["orchestration.dispatchCommand"]({
++          type: "thread.group.set",
++          commandId: CommandId.make(`team-${threadId}-${(sent += 1)}`),
++          threadId: ThreadId.make(threadId),
++          group: value,
++        }),
++      );
++    try {
++      await browser.setViewport({ width: 1440, height: 950 });
++      await t3.open("/settings/labs");
++      await screen.getByRole("button", "I understand", { exact: true }).click();
++      await screen.getByRole("switch", "Split Workspace", { exact: true }).click();
++      await t3.open({ threadId: dan });
++
++      const icon = { kind: "lucide", name: "rocket", color: "violet" } as const;
++      await group(lead, { id: "team", name: "Launch team", icon });
++      await group(ada, { id: "team--p1", name: "Launch team · panes 1", icon });
++      await group(ben, { id: "team--p1", name: "Launch team · panes 1", icon });
++      const rows = () =>
++        browser.evaluate(() =>
++          [...document.querySelectorAll<HTMLElement>("[data-split-link]")].map((item) => ({
++            id: item.dataset.threadItem!.slice(item.dataset.threadItem!.indexOf(":") + 1),
++            panel: item.querySelector("[data-split-panel]") !== null,
++          })),
++        );
++      const inBox = async () => (await rows()).map(({ id }) => id).toSorted();
++      const withPanel = async () =>
++        (await rows()).flatMap(({ id, panel }) => (panel ? [id] : [])).toSorted();
++      await expect.poll(inBox).toEqual([lead, ada, ben].toSorted());
++      await expect.poll(withPanel).toEqual([ada, ben].toSorted());
++      await expect(browser.locator('[data-sidebar-row="split:team"]')).toContainText("Launch team");
++      // T3's own heading for the same group would list it twice.
++      await expect(browser.locator('[data-sidebar-row^="split:"]')).toHaveCount(1);
++      await expect
++        .poll(() =>
++          browser.evaluate(
++            () =>
++              [...document.querySelectorAll("li")].filter((item) =>
++                item.textContent?.includes("Launch team · panes"),
++              ).length,
++          ),
++        )
++        .toBe(0);
++
++      // The thread on screen stays alone until the user opens the set.
++      const panels = browser.locator("[data-split-pane]:not([hidden])");
++      await expect(panels).toHaveCount(1);
++      // The sidebar drops a press on a row that moved within the last half second.
++      await expect
++        .poll(async () => {
++          await browser.locator(`[data-sidebar-row$=":${ada}"]`).click();
++          return browser.evaluate(() => decodeURIComponent(location.pathname));
++        })
++        .toContain(ada);
++      await expect(panels).toHaveCount(2);
++      await group(cleo, { id: "team--p1", name: "Launch team · panes 1", icon });
++      await expect(panels).toHaveCount(3);
++      await app.screenshot("split-group-sync");
++      await group(ben, null);
++      await expect(panels).toHaveCount(2);
++      await expect.poll(inBox).toEqual([lead, ada, cleo].toSorted());
++
++      // Dan opens beside them here, so the server must learn that he joined the set.
++      const row = `[data-sidebar-row$=":${dan}"]`;
++      await browser.evaluate((target) => {
++        const element = document.querySelector(target)!;
++        const box = element.getBoundingClientRect();
++        element.dispatchEvent(
++          new MouseEvent("contextmenu", {
++            bubbles: true,
++            cancelable: true,
++            button: 2,
++            clientX: box.left + box.width / 2,
++            clientY: box.top + box.height / 2,
++          }),
++        );
++        return null;
++      }, row);
++      await screen.getByRole("menuitem", "Open to the side", { exact: true }).click();
++      await expect(panels).toHaveCount(3);
++      const saved = () =>
++        call((client) =>
++          Effect.forEach(threads, ({ threadId }) =>
++            client["orchestration.getThreadProjection"]({
++              threadId: ThreadId.make(threadId),
++            }).pipe(Effect.map(({ thread }) => [threadId, thread.group?.id ?? null] as const)),
++          ).pipe(Effect.map((entries) => Object.fromEntries(entries))),
++        );
++      await expect.poll(saved).toMatchObject({
++        [lead]: "team",
++        [ada]: "team--p1",
++        [cleo]: "team--p1",
++        [dan]: "team--p1",
++        [ben]: null,
++      });
++      await browser.reload();
++      await expect(panels).toHaveCount(3);
++      await expect.poll(inBox).toEqual([lead, ada, cleo, dan].toSorted());
++    } finally {
++      await call((client) =>
++        client["server.updateSettings"]({ patch: { threadGroupsEnabled: false } }),
++      );
++    }
++  },
++);

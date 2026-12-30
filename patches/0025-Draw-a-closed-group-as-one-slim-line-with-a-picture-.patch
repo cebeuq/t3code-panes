@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:34:19 -0600
+Subject: [PATCH 25/33] Draw a closed group as one slim line with a picture of
+ its panels
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.tsx           |  5 +--
+ .../components/sidebar/SidebarSplitBlock.tsx  | 35 +++++++----------
+ .../components/sidebar/SidebarSplitHeader.tsx |  4 +-
+ .../src/components/sidebar/SplitSketch.tsx    | 39 ++++++++++++++++---
+ apps/web/src/components/sidebar/splitLinks.ts | 17 ++++++++
+ 5 files changed, 69 insertions(+), 31 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 8e032886d30..66ed10d01ac 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -171,6 +171,7 @@ import {
+   sectionSplitLinks,
+   splitRowAt,
+   splitPanels,
++  splitPictures,
+   splitRowLinks,
+ } from "./sidebar/splitLinks";
+ import { SidebarSplitBlock } from "./sidebar/SidebarSplitBlock";
+@@ -4593,9 +4594,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               sortableId={item.key}
+                               contextDrag={isContextDrag}
+                               members={split.box.map((key) => threadByKey.get(key)!)}
+-                              colors={split.box.flatMap(
+-                                (key) => splitPanelByKey.get(key)?.color ?? [],
+-                              )}
++                              pictures={splitPictures(splitLinks, split.groupId)}
+                               shown={split.shown}
+                               onToggle={toggleSplitGroup}
+                             />,
+diff --git a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+index f42309a7b1d..8a3b3ec23fe 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+@@ -11,6 +11,7 @@ import { animateSidebarLayoutChanges } from "../Sidebar.logic";
+ import { ThreadGroupIcon } from "../ProjectFavicon";
+ import { useSplitGroupLabel } from "../SplitGroupSync";
+ import { SPLIT_HEADER_CLASS_NAME } from "./SidebarSplitHeader";
++import { SplitPictures, type SplitPicture } from "./SplitSketch";
+ import { resolveHeadingStatus } from "./SidebarThreadGroup";
+ import {
+   resolveThreadStatusPresentation,
+@@ -25,8 +26,7 @@ export function SidebarSplitBlock(props: {
+   sortableId: string;
+   contextDrag: boolean;
+   members: readonly EnvironmentThreadShell[];
+-  /** The colors of the members that have a panel. */
+-  colors: readonly string[];
++  pictures: readonly SplitPicture[];
+   shown: boolean;
+   onToggle: (groupId: string) => void;
+ }): ReactNode {
+@@ -47,10 +47,10 @@ export function SidebarSplitBlock(props: {
+       data-thread-item={props.sortableId}
+       data-split-block={props.groupId}
+       className={cn(
+-        "relative mb-1 shrink-0 list-none rounded-lg border p-0.5 data-split-over:border-primary/70 data-split-over:bg-primary/12",
++        "relative mb-1 h-8 shrink-0 list-none rounded-lg border any-pointer-coarse:h-11 data-split-over:border-primary/70 data-split-over:bg-primary/12",
+         props.shown
+           ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
+-          : "border-sidebar-foreground/15 bg-sidebar-foreground/3",
++          : "border-transparent bg-sidebar-foreground/6",
+       )}
+       style={{
+         transform: props.contextDrag ? undefined : CSS.Translate.toString(transform),
+@@ -58,14 +58,6 @@ export function SidebarSplitBlock(props: {
+         visibility: transform?.scaleY === 0 ? "hidden" : undefined,
+       }}
+     >
+-      <span
+-        aria-hidden
+-        className="pointer-events-none absolute inset-y-1.5 start-0.5 z-20 flex w-1 flex-col gap-0.5"
+-      >
+-        {props.colors.map((color) => (
+-          <span key={color} className="flex-1 rounded-full" style={{ background: color }} />
+-        ))}
+-      </span>
+       <button
+         type="button"
+         data-sidebar-row={`split:${props.groupId}`}
+@@ -73,17 +65,23 @@ export function SidebarSplitBlock(props: {
+         onClick={() => props.onToggle(props.groupId)}
+         className={cn(
+           SPLIT_HEADER_CLASS_NAME,
+-          "min-h-11 py-1.5 text-sm font-medium",
++          "h-full ps-3 text-xs font-medium",
+           props.shown
+             ? "text-sidebar-foreground"
+-            : "text-sidebar-foreground/75 hover:text-sidebar-foreground",
++            : "text-sidebar-muted-foreground hover:text-sidebar-foreground",
+         )}
+       >
+         <ChevronDownIcon className="size-3 shrink-0 -rotate-90 text-icon-muted" />
+-        {label?.icon ? <ThreadGroupIcon icon={label.icon} className="size-4 shrink-0" /> : null}
+-        <span className="line-clamp-2 min-w-0 flex-1" dir="auto">
+-          {label?.name ?? titles}
++        {label?.icon ? <ThreadGroupIcon icon={label.icon} className="size-3.5 shrink-0" /> : null}
++        <span className="flex min-w-0 flex-1 items-center gap-1.5">
++          <span className="truncate" dir="auto">
++            {label?.name ?? titles}
++          </span>
++          <span className="shrink-0 font-normal text-secondary-label tabular-nums">
++            {props.members.length}
++          </span>
+         </span>
++        <SplitPictures pictures={props.pictures} label={gt`Side by side`} />
+         {status ? (
+           <span className="shrink-0">
+             <TopStatusIcon
+@@ -93,9 +91,6 @@ export function SidebarSplitBlock(props: {
+             <span className="sr-only">{status.label}</span>
+           </span>
+         ) : null}
+-        <span className="shrink-0 text-xs font-normal text-secondary-label tabular-nums">
+-          {props.members.length}
+-        </span>
+       </button>
+     </li>
+   );
+diff --git a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+index d1b743db97a..8cd02f5a107 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+@@ -44,10 +44,10 @@ export function SidebarSplitHeader(props: {
+     >
+       <ChevronDownIcon className="size-3 shrink-0 text-icon-muted" />
+       {label?.icon ? <ThreadGroupIcon icon={label.icon} className="size-3.5 shrink-0" /> : null}
+-      <span className="min-w-0 flex-1 truncate" dir="auto">
++      <span className="min-w-0 truncate" dir="auto">
+         {label?.name ?? gt`Group`}
+       </span>
+-      <span className="font-normal tabular-nums">{props.count}</span>
++      <span className="font-normal text-secondary-label tabular-nums">{props.count}</span>
+     </button>
+   );
+ }
+diff --git a/apps/web/src/components/sidebar/SplitSketch.tsx b/apps/web/src/components/sidebar/SplitSketch.tsx
+index 361c4187a58..6bcb3764f35 100644
+--- a/apps/web/src/components/sidebar/SplitSketch.tsx
++++ b/apps/web/src/components/sidebar/SplitSketch.tsx
+@@ -1,8 +1,11 @@
+ import type { SplitCell } from "../../splitWorkspaceGeometry";
+ 
+-/** A small drawing of a group's panels, with one of them filled in its color. */
+-export function SplitSketch(props: { cells: string; cell: number; color: string; label: string }) {
+-  const cells = JSON.parse(props.cells) as readonly SplitCell[];
++function SplitCells(props: {
++  cells: readonly SplitCell[];
++  /** The color of each cell. A cell without one is dim. */
++  colors: readonly (string | undefined)[];
++  label: string;
++}) {
+   return (
+     <svg
+       role="img"
+@@ -10,7 +13,7 @@ export function SplitSketch(props: { cells: string; cell: number; color: string;
+       viewBox="0 0 20 16"
+       className="h-3 w-3.75 shrink-0 text-sidebar-foreground"
+     >
+-      {cells.map(([x, y, width, height], index) => (
++      {props.cells.map(([x, y, width, height], index) => (
+         <rect
+           key={`${x}:${y}`}
+           x={x * 20 + 0.75}
+@@ -18,10 +21,34 @@ export function SplitSketch(props: { cells: string; cell: number; color: string;
+           width={width * 20 - 1.5}
+           height={height * 16 - 1.5}
+           rx={1.5}
+-          fill={index === props.cell ? props.color : "currentColor"}
+-          opacity={index === props.cell ? 1 : 0.25}
++          fill={props.colors[index] ?? "currentColor"}
++          opacity={props.colors[index] ? 1 : 0.25}
+         />
+       ))}
+     </svg>
+   );
+ }
++
++/** A small drawing of a group's panels, with one of them filled in its color. */
++export function SplitSketch(props: { cells: string; cell: number; color: string; label: string }) {
++  const cells = JSON.parse(props.cells) as readonly SplitCell[];
++  return (
++    <SplitCells
++      cells={cells}
++      colors={cells.map((_, index) => (index === props.cell ? props.color : undefined))}
++      label={props.label}
++    />
++  );
++}
++
++export interface SplitPicture {
++  readonly cells: readonly SplitCell[];
++  readonly colors: readonly (string | undefined)[];
++}
++
++/** A whole group's panels, one picture for each set that takes turns on screen. */
++export function SplitPictures(props: { pictures: readonly SplitPicture[]; label: string }) {
++  return props.pictures.map((picture) => (
++    <SplitCells key={picture.colors.join()} {...picture} label={props.label} />
++  ));
++}
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index 1488d80eb7a..1e531b428c8 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -2,6 +2,7 @@ import { splitColorCss } from "../../splitColors";
+ import { useComposerDraftStore } from "../../composerDraftStore";
+ import { DraftId } from "../../lib/draftId";
+ import { type SplitLink, splitTargetKey } from "../../splitWorkspace";
++import type { SplitPicture } from "./SplitSketch";
+ 
+ export type SplitRowPosition = "only" | "first" | "middle" | "last";
+ 
+@@ -146,6 +147,22 @@ export function splitPanels(links: readonly SplitLink[]): ReadonlyMap<string, Sp
+   );
+ }
+ 
++/** Every set of a group's panels, each cell in the color of the thread it shows. */
++export function splitPictures(
++  links: readonly SplitLink[],
++  groupId: string,
++): readonly SplitPicture[] {
++  const link = links.find((each) => each.groupId === groupId);
++  if (!link) return [];
++  return link.sets.map((cells, set) => ({
++    cells,
++    colors: cells.map((_, cell) => {
++      const member = link.members.find((each) => each.set === set && each.cell === cell);
++      return member && splitColorCss(member.color);
++    }),
++  }));
++}
++
+ const rowPosition = (above: boolean, below: boolean): SplitRowPosition =>
+   above ? (below ? "middle" : "last") : below ? "first" : "only";
+ 

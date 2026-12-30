@@ -1,0 +1,465 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:05:44 -0500
+Subject: [PATCH 27/33] Give group chats their own look: tinted bubbles, a
+ mark, and who is in them
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/chat/ChatHeader.tsx   |   9 +-
+ .../web/src/components/chat/GroupChatMark.tsx |  16 +++
+ .../components/chat/GroupChatMessageRow.tsx   | 124 +++++++++++-------
+ .../recentThreads/RecentThreadSwitcher.tsx    |   3 +
+ .../components/sidebar/SidebarThreadRow.tsx   |  11 +-
+ apps/web/src/groupChat.test.ts                |   4 +-
+ apps/web/src/groupChat.ts                     |  48 ++++---
+ 7 files changed, 146 insertions(+), 69 deletions(-)
+ create mode 100644 apps/web/src/components/chat/GroupChatMark.tsx
+
+diff --git a/apps/web/src/components/chat/ChatHeader.tsx b/apps/web/src/components/chat/ChatHeader.tsx
+index d35f80a6309..4531bbab96b 100644
+--- a/apps/web/src/components/chat/ChatHeader.tsx
++++ b/apps/web/src/components/chat/ChatHeader.tsx
+@@ -53,6 +53,8 @@ import { observeResize } from "~/lib/observeResize";
+ import { cn } from "~/lib/utils";
+ import { textDirection } from "~/textDirection";
+ import { useClientSettings } from "../../hooks/useSettings";
++import { GroupChatMark } from "./GroupChatMark";
++import { GroupChatHeaderNames, useIsGroupChat } from "./GroupChatMessageRow";
+ import { GuestShareIndicator } from "./GuestShareControls";
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ import { endSplitDraftDrag, startSplitDraftDrag, type OpenSplitDraft } from "../../splitWorkspace";
+@@ -113,6 +115,7 @@ export const ChatHeader = memo(function ChatHeader({
+   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
+   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
+   const activeThreadRef = scopeThreadRef(activeThreadEnvironmentId, activeThreadId);
++  const groupChat = useIsGroupChat(isServerThread ? activeThreadRef : null);
+   const canOperateThread = useEnvironmentScope(
+     activeThreadEnvironmentId,
+     AuthOrchestrationOperateScope,
+@@ -306,7 +309,7 @@ export const ChatHeader = memo(function ChatHeader({
+     >
+       <WorkspaceBreadcrumb
+         ariaLabel={gt`Thread breadcrumb`}
+-        className="flex-1 overflow-clip [overflow-clip-margin:2px]"
++        className="@container/breadcrumb flex-1 overflow-clip [overflow-clip-margin:2px]"
+       >
+         {activeProject ? (
+           <>
+@@ -416,6 +419,7 @@ export const ChatHeader = memo(function ChatHeader({
+               }
+               label={<div dir={textDirection(activeThreadTitle)}>{activeThreadTitle}</div>}
+             >
++              {groupChat ? <GroupChatMark className="me-0.5" /> : null}
+               <h2 className="min-w-0" dir={textDirection(activeThreadTitle)}>
+                 <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
+               </h2>
+@@ -439,6 +443,9 @@ export const ChatHeader = memo(function ChatHeader({
+               <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
+             </SharedTooltipTrigger>
+           )}
++          {renamingTitle === null && groupChat ? (
++            <GroupChatHeaderNames threadRef={activeThreadRef} />
++          ) : null}
+           {renamingTitle === null && activeThreadLinkOrigin ? (
+             <SharedTooltipTrigger
+               render={<Badge variant="info" size="sm" />}
+diff --git a/apps/web/src/components/chat/GroupChatMark.tsx b/apps/web/src/components/chat/GroupChatMark.tsx
+new file mode 100644
+index 00000000000..61dfc5ddd14
+--- /dev/null
++++ b/apps/web/src/components/chat/GroupChatMark.tsx
+@@ -0,0 +1,16 @@
++import { useGT } from "gt-react";
++import { UsersIcon } from "lucide-react";
++
++import { cn } from "../../lib/utils";
++
++/** Before a room's title wherever chats are listed. */
++export function GroupChatMark({ className }: { className?: string }) {
++  const gt = useGT();
++  return (
++    <UsersIcon
++      role="img"
++      aria-label={gt`Group chat`}
++      className={cn("size-3.5 shrink-0 text-muted-foreground", className)}
++    />
++  );
++}
+diff --git a/apps/web/src/components/chat/GroupChatMessageRow.tsx b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+index c6126c3934e..c39635a9a7a 100644
+--- a/apps/web/src/components/chat/GroupChatMessageRow.tsx
++++ b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+@@ -15,9 +15,10 @@ import {
+   type GroupChatMember,
+   type GroupChatMemberState,
+   groupChatNameColor,
++  groupChatTint,
+   isGroupChat,
+   useGroupChatMembers,
+-  useGroupChatSenderName,
++  useGroupChatSender,
+   withMemberNames,
+   withoutNameTags,
+ } from "../../groupChat";
+@@ -45,7 +46,26 @@ export function useIsGroupChat(threadRef: ScopedThreadRef | null): boolean {
+   return useQuietThreadShellSelector(threadRef, isGroupChat);
+ }
+ 
+-/** A message another chat's agent wrote in a room, drawn like an agent's own answer. */
++/** Who is in the room, after its title in the header. */
++export function GroupChatHeaderNames({ threadRef }: { threadRef: ScopedThreadRef }) {
++  const members = useGroupChatMembers(threadRef);
++  if (members.length === 0) return null;
++  return (
++    <span
++      className="ms-3 hidden min-w-0 shrink-[999] truncate text-xs @md/breadcrumb:block"
++      data-group-chat-names=""
++    >
++      {members.map((member, index) => (
++        <span key={member.threadId}>
++          {index === 0 ? null : <span className="text-muted-foreground">, </span>}
++          <span style={{ color: groupChatNameColor(member.hue) }}>{member.name}</span>
++        </span>
++      ))}
++    </span>
++  );
++}
++
++/** A message another chat's agent wrote in a room: a bubble in that agent's color, on the left. */
+ export function GroupChatMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+   const ctx = use(TimelineRowCtx);
+   const gt = useGT();
+@@ -58,15 +78,18 @@ export function GroupChatMessageRow({ row }: { row: Extract<TimelineRow, { kind:
+   const title = useQuietThreadShellSelector(sender, selectTitle);
+   const instance = useQuietThreadShellSelector(sender, selectInstance);
+   const members = useGroupChatMembers(ctx.threadRef);
+-  const nickname = useGroupChatSenderName(ctx.threadRef, sender);
++  const known = useGroupChatSender(ctx.threadRef, sender);
+   const name =
+-    nickname ||
++    known?.name ||
+     title ||
+     message.linkedSender?.title.trim() ||
+     gt({ context: "sender of a message from another agent" })`Agent`;
+   return (
+-    <div className="group/timeline-row min-w-0 px-1 py-0.5" data-group-chat-message="">
+-      <div className="mb-1 flex min-h-5 min-w-0 items-center gap-2">
++    <div
++      className="group/timeline-row flex min-w-0 items-start gap-2 px-1 py-0.5"
++      data-group-chat-message=""
++    >
++      <span className="mt-7.5 flex w-8 shrink-0">
+         {sender && instance ? (
+           <EnvironmentSubagentAvatar
+             environmentId={sender.environmentId}
+@@ -74,44 +97,55 @@ export function GroupChatMessageRow({ row }: { row: Extract<TimelineRow, { kind:
+             plain
+           />
+         ) : null}
+-        <h3 className="flex min-w-0 text-sm font-medium">
+-          {sender && title ? (
+-            <InlineButton
+-              onClick={() => ctx.onOpenThread(sender.threadId, sender.environmentId)}
+-              className="min-w-0"
+-            >
+-              <span className="truncate" style={{ color: groupChatNameColor(sender) }}>
+-                {name}
+-              </span>
+-            </InlineButton>
+-          ) : (
+-            <span className="truncate text-muted-foreground">{name}</span>
+-          )}
+-        </h3>
+-        {nickname && title ? (
+-          <span className="min-w-0 truncate text-xs text-muted-foreground">{title}</span>
+-        ) : null}
+-        <TimelineRowTimestamp
+-          alwaysVisible
+-          createdAt={message.createdAt}
+-          timestampFormat={ctx.timestampFormat}
+-        />
+-        <span className="ms-auto opacity-0 group-focus-within/timeline-row:opacity-100 group-hover/timeline-row:opacity-100 pointer-coarse:opacity-100">
+-          <MessageCopyButton text={message.text} variant="ghost" />
+-        </span>
+-      </div>
+-      <div data-thread-find-text="true">
+-        <ChatMarkdown
+-          text={withMemberNames(message.text, members)}
+-          previewMarkdownFences
+-          cwd={ctx.markdownCwd}
+-          threadRef={ctx.threadRef ?? undefined}
+-          lineBreaks={shouldPreserveAssistantLineBreaks(message.text)}
+-          skills={ctx.skills}
+-          headingLevelOffset={MESSAGE_HEADING_LEVEL}
+-          onRunShellCommand={ctx.onRunShellCommand}
+-          onImageExpand={ctx.onImageExpand}
+-        />
++      </span>
++      <div className="min-w-0 flex-1">
++        <div className="mb-1 flex min-h-5 min-w-0 items-center gap-2 ps-3">
++          <h3 className="flex min-w-0 text-sm font-medium">
++            {sender && title ? (
++              <InlineButton
++                onClick={() => ctx.onOpenThread(sender.threadId, sender.environmentId)}
++                className="min-w-0"
++              >
++                <span
++                  className="truncate"
++                  style={known ? { color: groupChatNameColor(known.hue) } : undefined}
++                >
++                  {name}
++                </span>
++              </InlineButton>
++            ) : (
++              <span className="truncate text-muted-foreground">{name}</span>
++            )}
++          </h3>
++          {known && title ? (
++            <span className="min-w-0 truncate text-xs text-muted-foreground">{title}</span>
++          ) : null}
++          <TimelineRowTimestamp
++            alwaysVisible
++            createdAt={message.createdAt}
++            timestampFormat={ctx.timestampFormat}
++          />
++          <span className="ms-auto opacity-0 group-focus-within/timeline-row:opacity-100 group-hover/timeline-row:opacity-100 pointer-coarse:opacity-100">
++            <MessageCopyButton text={message.text} variant="ghost" />
++          </span>
++        </div>
++        <div
++          className="w-fit max-w-full min-w-0 rounded-2xl rounded-ss-md bg-muted px-3 py-2"
++          style={known ? { backgroundColor: groupChatTint(known.hue) } : undefined}
++          data-thread-find-text="true"
++        >
++          <ChatMarkdown
++            text={withMemberNames(message.text, members)}
++            previewMarkdownFences
++            cwd={ctx.markdownCwd}
++            threadRef={ctx.threadRef ?? undefined}
++            lineBreaks={shouldPreserveAssistantLineBreaks(message.text)}
++            skills={ctx.skills}
++            headingLevelOffset={MESSAGE_HEADING_LEVEL}
++            onRunShellCommand={ctx.onRunShellCommand}
++            onImageExpand={ctx.onImageExpand}
++          />
++        </div>
+       </div>
+     </div>
+   );
+@@ -285,7 +319,7 @@ export function GroupChatMembers({
+                   plain
+                 />
+                 <span className="min-w-0 flex-1 truncate">
+-                  {member.name}
++                  <span style={{ color: groupChatNameColor(member.hue) }}>{member.name}</span>
+                   <span className="ms-2 text-xs font-normal text-muted-foreground">
+                     {member.title}
+                   </span>
+diff --git a/apps/web/src/components/recentThreads/RecentThreadSwitcher.tsx b/apps/web/src/components/recentThreads/RecentThreadSwitcher.tsx
+index 0de1f767f37..1c1acd42d37 100644
+--- a/apps/web/src/components/recentThreads/RecentThreadSwitcher.tsx
++++ b/apps/web/src/components/recentThreads/RecentThreadSwitcher.tsx
+@@ -19,6 +19,7 @@ import { type AtomRegistry } from "effect/reactivity";
+ import { use, useId, useState, useSyncExternalStore } from "react";
+ import { createPortal } from "react-dom";
+ 
++import { isGroupChat } from "../../groupChat";
+ import { resolveShortcutCommand } from "../../keybindings";
+ import { isEditableFocused } from "../../lib/editableFocus";
+ import { primaryServerKeybindingsAtom } from "../../state/server";
+@@ -35,6 +36,7 @@ import {
+ import { useUiStateStore } from "../../uiStateStore";
+ import { useProjectLookups } from "../CommandPaletteLookups";
+ import { ProjectFavicon } from "../ProjectFavicon";
++import { GroupChatMark } from "../chat/GroupChatMark";
+ import { sidebarProviderEntriesAtom } from "../Sidebar";
+ import { resolveThreadLastVisitedAt, threadShortcutContext } from "../Sidebar.logic";
+ import {
+@@ -403,6 +405,7 @@ function RecentThreadRow(props: {
+       ) : null}
+       <span aria-hidden="true" className="flex min-w-0 flex-1 flex-col">
+         <span className="flex h-5 min-w-0 items-center gap-1.5">
++          {isGroupChat(thread) ? <GroupChatMark /> : null}
+           <span className="min-w-0 flex-1 truncate font-medium">{thread.title}</span>
+           <span className="flex shrink-0 items-center text-muted-foreground text-xs tabular-nums">
+             {topStatus ? (
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index af0a455177b..4793de3501c 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -8,6 +8,7 @@ import { discardComposerDraft } from "../../lib/discardComposerDraft";
+ import { formatWorktreePathForDisplay } from "../../worktreeCleanup";
+ import { projectIconTintClassName } from "../../projectIconColors";
+ import { contextMenuSourceOf } from "../../contextMenuSource";
++import { isGroupChat } from "../../groupChat";
+ import { requestCustomSnooze } from "../customSnoozeDialogStore";
+ import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
+ import { useDeadlinePassed } from "~/hooks/useDeadline";
+@@ -148,6 +149,7 @@ import { useQuietThreadShell } from "../../state/entities";
+ import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
+ import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
+ import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
++import { GroupChatMark } from "../chat/GroupChatMark";
+ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+ import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
+ import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../../providerInstances";
+@@ -283,7 +285,8 @@ export function SidebarProviderStack(props: {
+   const stack = resolveThreadProviderStack(props.thread);
+   const currentInstanceId = stack[stack.length - 1]!;
+   const currentEntry = props.providerEntryByInstanceId.get(currentInstanceId) ?? null;
+-  if (currentEntry === null) return null;
++  // Its mark stands before the title instead.
++  if (currentEntry === null || isGroupChat(props.thread)) return null;
+   const showInstanceBadge = shouldShowInstanceBadge(
+     currentEntry,
+     props.providerEntryByInstanceId.values(),
+@@ -1477,6 +1480,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       )}
+       dir={textDirection(thread.title)}
+     >
++      {isGroupChat(thread) ? (
++        <GroupChatMark className="me-1.5 inline-block align-[-0.15em]" />
++      ) : null}
+       {thread.title}
+       {isRegeneratingTitle ? (
+         <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
+@@ -2686,6 +2692,9 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
+                     : "text-foreground",
+               )}
+             >
++              {isGroupChat(thread) ? (
++                <GroupChatMark className="me-1.5 inline-block align-[-0.15em]" />
++              ) : null}
+               {thread.title}
+               {isRegeneratingTitle ? (
+                 <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
+diff --git a/apps/web/src/groupChat.test.ts b/apps/web/src/groupChat.test.ts
+index 64aabb24ebe..fc0ae5bdd87 100644
+--- a/apps/web/src/groupChat.test.ts
++++ b/apps/web/src/groupChat.test.ts
+@@ -10,8 +10,8 @@ it("reads the names the group chat program writes, and hides their ids", () => {
+   expect(
+     Object.fromEntries(groupChatNames([joined, "Ada (Web) left<!--mcp:1=--><!--2=Milo*-->"])),
+   ).toEqual({
+-    "mcp:1": { name: "Ada", here: false, head: false },
+-    "2": { name: "Milo", here: true, head: true },
++    "mcp:1": { name: "Ada", here: false, head: false, hue: 255 },
++    "2": { name: "Milo", here: true, head: true, hue: 60 },
+   });
+ });
+ 
+diff --git a/apps/web/src/groupChat.ts b/apps/web/src/groupChat.ts
+index 1b07986f9d8..503c5603bbc 100644
+--- a/apps/web/src/groupChat.ts
++++ b/apps/web/src/groupChat.ts
+@@ -1,5 +1,4 @@
+ import { useAtomValue } from "@effect/atom-react";
+-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+ import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+ import { resolveThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
+@@ -19,6 +18,7 @@ export interface GroupChatMember {
+   /** The first name the relay gave this agent. */
+   readonly name: string;
+   readonly title: string;
++  readonly hue: number;
+   readonly providerInstanceId: ProviderInstanceId;
+   /** Decides with the user who is in the room. */
+   readonly head: boolean;
+@@ -51,14 +51,21 @@ interface GroupChatName {
+   /** False once they left: what they wrote keeps their name. */
+   readonly here: boolean;
+   readonly head: boolean;
++  readonly hue: number;
+ }
+ 
++/** In the order agents join, so the few in a small room look least alike. */
++const HUES = [255, 60, 155, 350, 105, 300, 200, 25, 130, 325, 230, 80];
++
+ export function groupChatNames(notices: ReadonlyArray<string>): ReadonlyMap<string, GroupChatName> {
+   const names = new Map<string, GroupChatName>();
+   for (const notice of notices)
+     for (const [, id = "", name = "", head] of notice.matchAll(NAME_TAG)) {
+-      const known = name || names.get(id)?.name;
+-      if (known) names.set(id, { name: known, here: name !== "", head: head === "*" });
++      const before = names.get(id);
++      const known = name || before?.name;
++      if (!known) continue;
++      const hue = before?.hue ?? HUES[names.size % HUES.length]!;
++      names.set(id, { name: known, here: name !== "", head: head === "*", hue });
+     }
+   return names;
+ }
+@@ -78,6 +85,7 @@ export function groupChatMembers(
+           threadId: thread.id,
+           name: known.name,
+           title: thread.title,
++          hue: known.hue,
+           providerInstanceId:
+             thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId,
+           head: known.head,
+@@ -140,6 +148,7 @@ const sameMembers = (a: ReadonlyArray<GroupChatMember>, b: ReadonlyArray<GroupCh
+       member.threadId === other.threadId &&
+       member.name === other.name &&
+       member.title === other.title &&
++      member.hue === other.hue &&
+       member.providerInstanceId === other.providerInstanceId &&
+       member.head === other.head &&
+       member.state === other.state
+@@ -148,9 +157,9 @@ const sameMembers = (a: ReadonlyArray<GroupChatMember>, b: ReadonlyArray<GroupCh
+ 
+ const sameNames = (a: ReadonlyMap<string, GroupChatName>, b: ReadonlyMap<string, GroupChatName>) =>
+   a.size === b.size &&
+-  [...a].every(([id, { name, here, head }]) => {
++  [...a].every(([id, { name, here, head, hue }]) => {
+     const other = b.get(id);
+-    return other?.name === name && other.here === here && other.head === head;
++    return other?.name === name && other.here === here && other.head === head && other.hue === hue;
+   });
+ 
+ const roomKey = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
+@@ -192,29 +201,28 @@ export function useGroupChatMembers(ref: ScopedThreadRef | null): ReadonlyArray<
+   return useAtomValue(ref === null ? NO_MEMBERS_ATOM : membersAtom(roomKey(ref)));
+ }
+ 
+-const NO_NAME_ATOM = Atom.make(null);
++const NO_SENDER_ATOM = Atom.make(null);
+ 
+-const senderNameAtom = Atom.family((key: string) => {
++const senderAtom = Atom.family((key: string) => {
+   const [room, sender] = key.split("\0") as [string, string];
+-  return Atom.make((get) => get(namesAtom(room)).get(sender)?.name ?? null);
++  return Atom.make((get) => get(namesAtom(room)).get(sender) ?? null);
+ });
+ 
+-/** The name someone has or had in the room. */
+-export function useGroupChatSenderName(
++/** The name and color someone has or had in the room. */
++export function useGroupChatSender(
+   room: ScopedThreadRef | null,
+   sender: ScopedThreadRef | null,
+-): string | null {
++): GroupChatName | null {
+   return useAtomValue(
+     room && sender?.environmentId === room.environmentId
+-      ? senderNameAtom(`${roomKey(room)}\0${sender.threadId}`)
+-      : NO_NAME_ATOM,
++      ? senderAtom(`${roomKey(room)}\0${sender.threadId}`)
++      : NO_SENDER_ATOM,
+   );
+ }
+ 
+-/** A steady color for each name, so many agents from one provider can be told apart. */
+-export function groupChatNameColor(ref: ScopedThreadRef): string {
+-  let hash = 0;
+-  for (const letter of scopedThreadKey(ref)) hash = (hash * 31 + letter.charCodeAt(0)) | 0;
+-  const hue = Math.abs(hash) % 360;
+-  return `light-dark(oklch(0.48 0.13 ${hue}), oklch(0.8 0.1 ${hue}))`;
+-}
++export const groupChatNameColor = (hue: number) =>
++  `light-dark(oklch(0.48 0.13 ${hue}), oklch(0.8 0.1 ${hue}))`;
++
++/** The same color, faint enough to read a message on. */
++export const groupChatTint = (hue: number) =>
++  `color-mix(in oklab, ${groupChatNameColor(hue)} 12%, transparent)`;

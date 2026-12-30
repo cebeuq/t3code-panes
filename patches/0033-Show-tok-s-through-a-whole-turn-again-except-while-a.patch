@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:26:20 -0500
+Subject: [PATCH 33/33] Show tok/s through a whole turn again, except while a
+ tool runs
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../components/chat/tokenSpeed.logic.test.ts  | 39 ++++++++++++++-----
+ .../src/components/chat/tokenSpeed.logic.ts   | 25 +++++++++---
+ 2 files changed, 49 insertions(+), 15 deletions(-)
+
+diff --git a/apps/web/src/components/chat/tokenSpeed.logic.test.ts b/apps/web/src/components/chat/tokenSpeed.logic.test.ts
+index f7e737eb8bc..d7996b2114f 100644
+--- a/apps/web/src/components/chat/tokenSpeed.logic.test.ts
++++ b/apps/web/src/components/chat/tokenSpeed.logic.test.ts
+@@ -62,23 +62,36 @@ describe("live token speed", () => {
+     expect(meter.read()).toEqual({ tokensPerSecond: 100, counted: false });
+   });
+ 
+-  it("shows nothing while a tool runs, the model is waited on, or the turn is over", () => {
++  it("shows nothing while a tool runs or the turn is over", () => {
+     const meter = createLiveTokenSpeed();
+     const written = reply(400, 0, 2);
+     meter.observe(live({}, [written]));
+     expect(meter.read()).not.toBeNull();
+-    const done = { ...written, status: "completed" };
+-    meter.observe(live({}, [done]));
+-    expect(meter.read()).toBeNull();
+-    // Some providers leave the text open while a tool runs.
+     const tool = reply(0, 2, 2, { id: "tool", type: "command_execution" });
++    // Some providers leave the text open while a tool runs.
+     meter.observe(live({}, [written, tool]));
+     expect(meter.read()).toBeNull();
+-    const more = reply(400, 9, 11, { id: "more" });
+-    meter.observe(live({}, [done, { ...tool, status: "completed" }, more]));
+-    expect(meter.read()).not.toBeNull();
+-    meter.observe(live({ status: "completed" }, [more]));
++    meter.observe(live({ status: "completed" }, [written]));
++    expect(meter.read()).toBeNull();
++  });
++
++  it("keeps showing between steps, because Claude's next one is only heard of once it is written", () => {
++    const meter = createLiveTokenSpeed();
++    const claude = { nativeTurnRef: { driver: "claudeAgent" }, ...usage(80_033, 805, 8) };
++    const thought = reply(400, 0, 7, { type: "reasoning", status: "completed" });
++    const tool = reply(0, 8, 8, { id: "tool", type: "command_execution" });
++    const ran = { ...tool, status: "completed" };
++    const helper = reply(0, 9, 9, { id: "helper", type: "subagent" });
++    meter.observe(live({ ...claude, ...usage(80_033, 5, 0) }));
++    meter.observe(live(claude, [thought, tool]));
+     expect(meter.read()).toBeNull();
++    meter.observe(live(claude, [thought, ran]));
++    expect(meter.read()).toEqual({ tokensPerSecond: 100, counted: true });
++    // It waits for the helper it just started, but works beside an older one.
++    meter.observe(live(claude, [thought, ran, helper]));
++    expect(meter.read()).toBeNull();
++    meter.observe(live(claude, [helper, thought, ran]));
++    expect(meter.read()).not.toBeNull();
+   });
+ 
+   it("reads Claude's text at Claude's size of a token, once there is a second of it", () => {
+@@ -118,4 +131,12 @@ describe("Gemini token speed", () => {
+     meter.observe(thinking(620, 4));
+     expect(meter.read()).toEqual({ tokensPerSecond: 142.5, counted: false });
+   });
++
++  it("shows nothing once the text is done, since the next one opens as it starts", () => {
++    const meter = createLiveTokenSpeed();
++    meter.observe(live(gemini, [reply(400, 0, 2)]));
++    expect(meter.read()).not.toBeNull();
++    meter.observe(live(gemini, [reply(400, 0, 2, { status: "completed" })]));
++    expect(meter.read()).toBeNull();
++  });
+ });
+diff --git a/apps/web/src/components/chat/tokenSpeed.logic.ts b/apps/web/src/components/chat/tokenSpeed.logic.ts
+index be454c03c8b..f4fb81b476f 100644
+--- a/apps/web/src/components/chat/tokenSpeed.logic.ts
++++ b/apps/web/src/components/chat/tokenSpeed.logic.ts
+@@ -65,10 +65,23 @@ const WRITTEN: ReadonlySet<LiveItem["type"]> = new Set([
+ /** Rows that mark a moment or the user's side, not something the agent does. */
+ const MARKERS: ReadonlySet<LiveItem["type"]> = new Set(["user_message", "todo_list", "checkpoint"]);
+ 
+-/** Whether the newest thing the turn does is text or thinking that still goes on. */
+-function isWriting(items: readonly LiveItem[]): boolean {
+-  const newest = items.findLast((item) => !MARKERS.has(item.type));
+-  return newest !== undefined && WRITTEN.has(newest.type) && newest.status === "running";
++/** Whether the model is at work, as opposed to a tool or nobody. */
++function isWriting(items: readonly LiveItem[], gemini: boolean): boolean {
++  const steps = items.filter((item) => !MARKERS.has(item.type));
++  const newest = steps.at(-1);
++  if (newest && WRITTEN.has(newest.type) && newest.status === "running") return true;
++  // Only Antigravity opens a text when it starts. The server hears of Claude's and Codex's when they
++  // are all but written, so those are writing the next one whenever no tool runs. Helpers mostly work
++  // beside them, except for one that nothing was done since.
++  return (
++    !gemini &&
++    !steps.some(
++      (item) =>
++        item.status === "running" &&
++        !WRITTEN.has(item.type) &&
++        (item.type !== "subagent" || item === newest),
++    )
++  );
+ }
+ 
+ /**
+@@ -142,10 +155,10 @@ export function createLiveTokenSpeed() {
+       }
+       if (turn.tokenUsage) observeReport(turn.tokenUsage);
+       const own = turnItems.slice(-NEWEST_ITEMS).filter((item) => item.providerTurnId === turn.id);
+-      writing = isWriting(own);
++      writing = isWriting(own, isGemini(turn));
+       for (const item of own) observeText(item, turn);
+     },
+-    /** Null while the agent writes nothing: it waits, runs a tool, or is done. */
++    /** Null while a tool runs, the turn is over, or nothing was measured yet. */
+     read(): TokenSpeed | null {
+       if (!writing) return null;
+       const exact = stepsSpeed(counted, MIN_COUNTED_MS);

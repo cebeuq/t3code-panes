@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:48:14 -0600
+Subject: [PATCH 26/33] Only the user and a head decide who is in a group chat
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/chat/ChatComposer.tsx |   2 +-
+ .../components/chat/GroupChatMessageRow.tsx   | 113 +++++++++++++++---
+ .../components/chat/useComposerMenuItems.ts   |  10 +-
+ apps/web/src/groupChat.test.ts                |  13 +-
+ apps/web/src/groupChat.ts                     |  69 ++++++-----
+ 5 files changed, 143 insertions(+), 64 deletions(-)
+
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 70b645131a1..5c71ba6219f 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1036,7 +1036,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       : {}),
+     openMention: (path: string) => useRightPanelStore.getState().openFile(routeThreadRef, path),
+     memberName: (mention: string) =>
+-      groupChatMembers.find(({ name }) => name?.toLowerCase() === mention.toLowerCase())?.name ??
++      groupChatMembers.find(({ name }) => name.toLowerCase() === mention.toLowerCase())?.name ??
+       undefined,
+     expandVideo: (fileId: string) => {
+       const file = composerFiles.find((candidate) => candidate.id === fileId);
+diff --git a/apps/web/src/components/chat/GroupChatMessageRow.tsx b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+index b5c85b31742..c6126c3934e 100644
+--- a/apps/web/src/components/chat/GroupChatMessageRow.tsx
++++ b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+@@ -1,8 +1,14 @@
+ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+-import type { ProviderInstanceId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
++import {
++  AuthOrchestrationOperateScope,
++  type ProviderInstanceId,
++  type ScopedThreadRef,
++  type ThreadId,
++} from "@t3tools/contracts";
+ import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
+ import { useGT } from "gt-react";
++import { CrownIcon, EllipsisIcon, UserMinusIcon } from "lucide-react";
+ import { use } from "react";
+ 
+ import {
+@@ -15,9 +21,15 @@ import {
+   withMemberNames,
+   withoutNameTags,
+ } from "../../groupChat";
+-import { useQuietThreadShellSelector } from "../../state/entities";
++import { newMessageId } from "../../lib/utils";
++import { DEFAULT_INTERACTION_MODE } from "../../types";
++import { useQuietThreadShellSelector, useThreadShell } from "../../state/entities";
++import { useEnvironmentScope } from "../../state/session";
++import { threadEnvironment } from "../../state/threads";
++import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+ import ChatMarkdown from "../ChatMarkdown";
+ import { InlineButton } from "../ui/button";
++import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+ import { MessageCopyButton } from "./MessageCopyButton";
+ import { ThreadDetailsControl } from "./ThreadDetailsControl";
+ import { ThreadDetailsSection } from "./ThreadDetailsSection";
+@@ -119,10 +131,10 @@ export function GroupChatNotice({ text }: { text: string }) {
+   );
+ }
+ 
+-const memberName = (member: GroupChatMember) => member.name ?? member.title;
+-
+ function names(members: ReadonlyArray<GroupChatMember>) {
+-  return new Intl.ListFormat(undefined, { type: "conjunction" }).format(members.map(memberName));
++  return new Intl.ListFormat(undefined, { type: "conjunction" }).format(
++    members.map(({ name }) => name),
++  );
+ }
+ 
+ /** Under the last message: who is at work, and who cannot answer until something is done. */
+@@ -145,10 +157,10 @@ export function GroupChatActivity({ threadRef }: { threadRef: ScopedThreadRef |
+             onClick={() => ctx.onOpenThread(member.threadId, ctx.activeThreadEnvironmentId)}
+           >
+             {member.state === "asking"
+-              ? gt`${{ name: memberName(member) }} is waiting for your answer`
++              ? gt`${{ name: member.name }} is waiting for your answer`
+               : member.state === "limited"
+-                ? gt`${{ name: memberName(member) }} is at its usage limit`
+-                : gt`${{ name: memberName(member) }} stopped with an error`}
++                ? gt`${{ name: member.name }} is at its usage limit`
++                : gt`${{ name: member.name }} stopped with an error`}
+           </InlineButton>
+         ))}
+         {working.length === 0 ? null : (
+@@ -181,6 +193,68 @@ function GroupChatMemberStatus({ state }: { state: GroupChatMemberState }) {
+   );
+ }
+ 
++/** The user's say over who is in the room, sent as the same commands they could type. */
++function GroupChatMemberMenu({
++  threadRef,
++  member,
++}: {
++  threadRef: ScopedThreadRef;
++  member: GroupChatMember;
++}) {
++  const gt = useGT();
++  const runtimeMode = useThreadShell(threadRef)?.runtimeMode;
++  const allowed = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
++  const startTurn = useOrchestrationCommand(threadEnvironment.startTurn);
++  if (!allowed || runtimeMode === undefined) return null;
++  const say = (command: "head" | "remove") =>
++    void startTurn({
++      environmentId: threadRef.environmentId,
++      input: {
++        threadId: threadRef.threadId,
++        message: {
++          messageId: newMessageId(),
++          role: "user",
++          text: `/${command} @${member.name}`,
++          attachments: [],
++        },
++        runtimeMode,
++        interactionMode: DEFAULT_INTERACTION_MODE,
++        dispatchMode: "queue",
++      },
++    });
++  return (
++    <Menu>
++      <span className="flex shrink-0 opacity-0 group-hover/member:opacity-100 has-[:focus-visible]:opacity-100 has-[[data-popup-open]]:opacity-100 pointer-coarse:opacity-100">
++        <MenuTrigger
++          render={
++            <ThreadDetailsControl
++              size="icon-xs"
++              variant="ghost"
++              part="icon"
++              tone="muted"
++              aria-label={gt`Options for ${{ name: member.name }}`}
++            />
++          }
++        >
++          <EllipsisIcon className="size-3.5" />
++        </MenuTrigger>
++      </span>
++      <MenuPopup align="end">
++        {member.head ? null : (
++          <MenuItem onClick={() => say("head")}>
++            <CrownIcon />
++            {gt`Make head`}
++          </MenuItem>
++        )}
++        <MenuItem onClick={() => say("remove")}>
++          <UserMinusIcon />
++          {gt`Remove from chat`}
++        </MenuItem>
++      </MenuPopup>
++    </Menu>
++  );
++}
++
+ /** The thread card's list of who is in the room. */
+ export function GroupChatMembers({
+   threadRef,
+@@ -200,23 +274,30 @@ export function GroupChatMembers({
+       <ul className="flex max-h-64 flex-col overflow-y-auto">
+         {members.map((member) => {
+           return (
+-            <li key={member.threadId}>
+-              <ThreadDetailsControl onClick={() => onOpenThread(member.threadId)}>
++            <li key={member.threadId} className="group/member flex items-center">
++              <ThreadDetailsControl
++                className="min-w-0 flex-1"
++                onClick={() => onOpenThread(member.threadId)}
++              >
+                 <EnvironmentSubagentAvatar
+                   environmentId={threadRef.environmentId}
+                   providerInstanceId={member.providerInstanceId}
+                   plain
+                 />
+                 <span className="min-w-0 flex-1 truncate">
+-                  {memberName(member)}
+-                  {member.name ? (
+-                    <span className="ms-2 text-xs font-normal text-muted-foreground">
+-                      {member.title}
+-                    </span>
+-                  ) : null}
++                  {member.name}
++                  <span className="ms-2 text-xs font-normal text-muted-foreground">
++                    {member.title}
++                  </span>
+                 </span>
++                {member.head ? (
++                  <span className="shrink-0 text-xs font-normal text-foreground/80">
++                    {gt({ context: "the agent in charge of a group chat" })`Head`}
++                  </span>
++                ) : null}
+                 <GroupChatMemberStatus state={member.state} />
+               </ThreadDetailsControl>
++              <GroupChatMemberMenu threadRef={threadRef} member={member} />
+             </li>
+           );
+         })}
+diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
+index aa2dd2c10f3..264b0625d31 100644
+--- a/apps/web/src/components/chat/useComposerMenuItems.ts
++++ b/apps/web/src/components/chat/useComposerMenuItems.ts
+@@ -69,7 +69,6 @@ const SIDE_COMMAND_DESCRIPTION = msg("Ask a side question in a new side chat");
+ const BTW_COMMAND_DESCRIPTION = msg("Same as /side");
+ const FORK_COMMAND_DESCRIPTION = msg("Fork from the last response");
+ const CLEAR_COMMAND_DESCRIPTION = msg("Start a fresh session; earlier messages stay visible");
+-const GROUP_CHAT_MEMBER_DESCRIPTION = msg("In this chat");
+ const GROUP_CHAT_THREAD_DESCRIPTION = msg({ context: "noun, search result type" })`Thread`;
+ const EMPTY_PULL_REQUEST_LIST_TARGETS: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>> =
+   [];
+@@ -235,7 +234,7 @@ export function useComposerMenuItems({
+       const query = composerTrigger.query.trim().toLowerCase();
+       const members = (groupChatMembers ?? []).filter(
+         ({ name, title }) =>
+-          name?.toLowerCase().startsWith(query) ||
++          name.toLowerCase().startsWith(query) ||
+           title.toLowerCase().includes(query) ||
+           groupChatName(title).includes(query),
+       );
+@@ -266,10 +265,9 @@ export function useComposerMenuItems({
+           id: `thread:${environmentId}:${member.threadId}`,
+           type: "thread" as const,
+           thread: { environmentId, threadId: member.threadId },
+-          label: member.name ?? member.title,
+-          description:
+-            member.name === null ? messages(GROUP_CHAT_MEMBER_DESCRIPTION) : member.title,
+-          ...(member.name === null ? {} : { mention: member.name.toLowerCase() }),
++          label: member.name,
++          description: member.title,
++          mention: member.name.toLowerCase(),
+         })),
+         ...named
+           .filter((shell) => !isGroupChat(shell))
+diff --git a/apps/web/src/groupChat.test.ts b/apps/web/src/groupChat.test.ts
+index 0679e431b80..64aabb24ebe 100644
+--- a/apps/web/src/groupChat.test.ts
++++ b/apps/web/src/groupChat.test.ts
+@@ -4,17 +4,19 @@ import { expect, it } from "vite-plus/test";
+ import { groupChatNames, withMemberNames, withoutNameTags } from "./groupChat";
+ 
+ it("reads the names the group chat program writes, and hides their ids", () => {
+-  const joined = "Ada (Web) (old), Milo (Tests) joined<!--mcp:1=Ada--><!--2=Milo-->";
++  const joined = "Ada (Web) (old), Milo (Tests) joined<!--mcp:1=Ada*--><!--2=Milo-->";
+   expect(withoutNameTags(joined)).toBe("Ada (Web) (old), Milo (Tests) joined");
+   expect(withoutNameTags("<!--mcp:1=Ada--><!--2=Milo-->")).toBe("");
+-  expect(Object.fromEntries(groupChatNames([joined, "Ada (Web) left<!--mcp:1=-->"]))).toEqual({
+-    "mcp:1": { name: "Ada", here: false },
+-    "2": { name: "Milo", here: true },
++  expect(
++    Object.fromEntries(groupChatNames([joined, "Ada (Web) left<!--mcp:1=--><!--2=Milo*-->"])),
++  ).toEqual({
++    "mcp:1": { name: "Ada", here: false, head: false },
++    "2": { name: "Milo", here: true, head: true },
+   });
+ });
+ 
+ it("calls members by name inside messages, but leaves code and strangers alone", () => {
+-  const member = (id: string, name: string | null, title: string) => ({
++  const member = (id: string, name: string, title: string) => ({
+     threadId: ThreadId.make(id),
+     name,
+     title,
+@@ -23,7 +25,6 @@ it("calls members by name inside messages, but leaves code and strangers alone",
+     member("mcp:1", "Ada", "API: login"),
+     member("2", "Milo", "Tests"),
+     member("3", "Zoe", "Tests"),
+-    member("4", null, "New here"),
+   ];
+   expect(
+     withMemberNames("@api-login, @milo and @mcp:1: ask @tests, @new-here, me@ada.com", members),
+diff --git a/apps/web/src/groupChat.ts b/apps/web/src/groupChat.ts
+index 9473d5c6111..1b07986f9d8 100644
+--- a/apps/web/src/groupChat.ts
++++ b/apps/web/src/groupChat.ts
+@@ -12,15 +12,16 @@ import {
+ import { Atom } from "effect/reactivity";
+ 
+ import { GROUP_CHAT_INSTANCE_ID } from "./groupChatProvider";
+-import { parseSplitGroupId } from "./splitGroupSync";
+ import { environmentThreadDetails, environmentThreadShells } from "./state/threads";
+ 
+ export interface GroupChatMember {
+   readonly threadId: ThreadId;
+-  /** The first name the relay gave this agent, or null before the chat's first message. */
+-  readonly name: string | null;
++  /** The first name the relay gave this agent. */
++  readonly name: string;
+   readonly title: string;
+   readonly providerInstanceId: ProviderInstanceId;
++  /** Decides with the user who is in the room. */
++  readonly head: boolean;
+   readonly state: GroupChatMemberState;
+ }
+ 
+@@ -40,8 +41,8 @@ export const isGroupChat = (
+   shell: Pick<EnvironmentThreadShell, "modelSelection"> | null | undefined,
+ ) => shell?.modelSelection.instanceId === GROUP_CHAT_INSTANCE_ID;
+ 
+-/** The relay's own messages carry `<!--thread id=Name-->`, with no name for someone who left. */
+-const NAME_TAG = /<!--([^\s=]+)=([A-Za-z0-9]*)-->/g;
++/** The relay's own messages carry `<!--thread id=Name-->`: `Name*` is the head, no name is out. */
++const NAME_TAG = /<!--([^\s=]+)=([A-Za-z0-9]*)(\*?)-->/g;
+ 
+ export const withoutNameTags = (text: string) => text.replace(NAME_TAG, "").trim();
+ 
+@@ -49,48 +50,42 @@ interface GroupChatName {
+   readonly name: string;
+   /** False once they left: what they wrote keeps their name. */
+   readonly here: boolean;
++  readonly head: boolean;
+ }
+ 
+ export function groupChatNames(notices: ReadonlyArray<string>): ReadonlyMap<string, GroupChatName> {
+   const names = new Map<string, GroupChatName>();
+   for (const notice of notices)
+-    for (const [, id = "", name = ""] of notice.matchAll(NAME_TAG)) {
++    for (const [, id = "", name = "", head] of notice.matchAll(NAME_TAG)) {
+       const known = name || names.get(id)?.name;
+-      if (known) names.set(id, { name: known, here: name !== "" });
++      if (known) names.set(id, { name: known, here: name !== "", head: head === "*" });
+     }
+   return names;
+ }
+ 
+-/** Who is in the room: the chats in its group, and whoever the relay named. */
++/** Who is in the room: whoever the relay named and did not take out again. */
+ export function groupChatMembers(
+-  room: Pick<EnvironmentThreadShell, "id" | "group">,
++  roomId: ThreadId,
+   threads: ReadonlyArray<EnvironmentThreadShell>,
+   names: ReadonlyMap<string, GroupChatName>,
+ ): ReadonlyArray<GroupChatMember> {
+-  const groupId = room.group ? parseSplitGroupId(room.group.id).groupId : null;
+   return threads
+-    .filter(
+-      (thread) =>
+-        thread.id !== room.id &&
+-        thread.archivedAt === null &&
+-        !isGroupChat(thread) &&
+-        (names.get(thread.id)?.here ||
+-          (groupId !== null &&
+-            thread.group != null &&
+-            parseSplitGroupId(thread.group.id).groupId === groupId)),
+-    )
+-    .map((thread) => ({
+-      threadId: thread.id,
+-      name: names.get(thread.id)?.name ?? null,
+-      title: thread.title,
+-      providerInstanceId: thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId,
+-      state: memberState(thread),
+-    }))
+-    .toSorted(
+-      (a, b) =>
+-        (a.name ?? a.title).localeCompare(b.name ?? b.title) ||
+-        a.threadId.localeCompare(b.threadId),
+-    );
++    .flatMap((thread) => {
++      const known = names.get(thread.id);
++      if (!known?.here || thread.id === roomId || thread.archivedAt !== null) return [];
++      return [
++        {
++          threadId: thread.id,
++          name: known.name,
++          title: thread.title,
++          providerInstanceId:
++            thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId,
++          head: known.head,
++          state: memberState(thread),
++        },
++      ];
++    })
++    .toSorted((a, b) => Number(b.head) - Number(a.head) || a.name.localeCompare(b.name));
+ }
+ 
+ /** What `@` finds a chat by outside the room: its title in lower case with dashes, as in the relay. */
+@@ -116,7 +111,7 @@ export function withMemberNames(
+   const nameOf = (word: string) => {
+     const known = members.find(
+       ({ name, threadId }) =>
+-        word === name?.toLowerCase() ||
++        word === name.toLowerCase() ||
+         word === threadId ||
+         (word.length > 30 && threadId.endsWith(`:${word}`)),
+     );
+@@ -146,13 +141,17 @@ const sameMembers = (a: ReadonlyArray<GroupChatMember>, b: ReadonlyArray<GroupCh
+       member.name === other.name &&
+       member.title === other.title &&
+       member.providerInstanceId === other.providerInstanceId &&
++      member.head === other.head &&
+       member.state === other.state
+     );
+   });
+ 
+ const sameNames = (a: ReadonlyMap<string, GroupChatName>, b: ReadonlyMap<string, GroupChatName>) =>
+   a.size === b.size &&
+-  [...a].every(([id, { name, here }]) => b.get(id)?.name === name && b.get(id)?.here === here);
++  [...a].every(([id, { name, here, head }]) => {
++    const other = b.get(id);
++    return other?.name === name && other.here === here && other.head === head;
++  });
+ 
+ const roomKey = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
+ 
+@@ -182,7 +181,7 @@ const membersAtom = Atom.family((key: string) => {
+     );
+     const room = threads.find((thread) => thread.id === ref.threadId);
+     if (!room || !isGroupChat(room)) return NO_MEMBERS;
+-    return groupChatMembers(room, threads, get(namesAtom(key)));
++    return groupChatMembers(room.id, threads, get(namesAtom(key)));
+   }).pipe(Atom.withEquality(sameMembers), Atom.withLabel(`web-group-chat-members:${key}`));
+ });
+ 

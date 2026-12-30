@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:38:26 -0500
+Subject: [PATCH 31/33] Give collapsed names one width, line up their stats,
+ and slide names to the last letter
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../components/sidebar/SidebarThreadRow.tsx   | 169 ++++++++++++------
+ apps/web/src/index.css                        |  18 +-
+ scripts/scenarios/split-groups.e2e.ts         |   2 +
+ 3 files changed, 130 insertions(+), 59 deletions(-)
+
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 8061eef3637..5769c79f31e 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -246,21 +246,43 @@ export function JumpHintBadge(props: { label: string }) {
+ export const JUMP_HINT_SLOT_CLASS_NAME =
+   "grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible";
+ 
+-function WorkingDuration(props: { environmentId: EnvironmentId; startedAt: string | null }) {
++function WorkingDuration(props: {
++  environmentId: EnvironmentId;
++  startedAt: string | null;
++  compact?: boolean | undefined;
++}) {
+   const startedMs = props.startedAt !== null ? Date.parse(props.startedAt) : Number.NaN;
+   if (Number.isNaN(startedMs)) return null;
+-  return <WorkingDurationLabel environmentId={props.environmentId} startedMs={startedMs} />;
++  return (
++    <WorkingDurationLabel
++      environmentId={props.environmentId}
++      startedMs={startedMs}
++      compact={props.compact}
++    />
++  );
+ }
+ 
+ // Self-ticking on the shared clock, keeping the snapshot stable until the displayed duration changes.
+-function WorkingDurationLabel(props: { environmentId: EnvironmentId; startedMs: number }) {
++function WorkingDurationLabel(props: {
++  environmentId: EnvironmentId;
++  startedMs: number;
++  /** Past an hour, leaves out the minutes. */
++  compact?: boolean | undefined;
++}) {
+   const readShownMs = () =>
+     workingDurationShownMs(
+       toServerClock(props.environmentId, secondTick.getSnapshot()) - props.startedMs,
+     );
+   const shownMs = useSyncExternalStore(secondTick.subscribe, readShownMs, readShownMs);
+   const messages = useMessages();
+-  return <span className="tabular-nums">{formatWorkingDurationLabel(shownMs, messages)}</span>;
++  const hours = Math.floor(shownMs / 3_600_000);
++  return (
++    <span className="tabular-nums">
++      {props.compact && hours > 0
++        ? messages(msg`${{ count: hours }}h`)
++        : formatWorkingDurationLabel(shownMs, messages)}
++    </span>
++  );
+ }
+ 
+ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
+@@ -278,8 +300,10 @@ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
+ // The compact provider's account tab ring reaches past the icon's right edge, and the tab hangs
+ // below it. A clipped line ending in it keeps room past its right edge without moving its items.
+ const LINE_BADGE_ROOM_CLASS_NAME = "-mr-0.75 pr-0.75";
+-// A stat without room wraps onto a second line, which is cut off, so none shows in part.
+-const COLLAPSED_STATS_CLASS_NAME = "h-5 flex-wrap overflow-clip content-start *:h-5";
++// Measured against the whole row, so the stats start at the same place whatever the status takes.
++// The stats need about 12rem; a wider sidebar gives the rest to the name.
++const COLLAPSED_LEAD_CLASS_NAME =
++  "flex w-[clamp(37cqw,100cqw-12rem,60cqw)] shrink-0 items-center gap-1.5";
+ const isTitle = (token: SidebarRowToken) => token.id === "title";
+ const DIMMED_PROJECT_ICON_CLASS_NAME =
+   "opacity-40 grayscale group-focus-within/sidebar-row:opacity-100 group-focus-within/sidebar-row:grayscale-0 group-hover/sidebar-row:opacity-100 group-hover/sidebar-row:grayscale-0";
+@@ -287,10 +311,10 @@ const DIMMED_PROJECT_ICON_CLASS_NAME =
+ /** Cut short until the row is hovered, then slides to its end and back. A title that fits stays. */
+ function SlidingTitle(props: { title: string; children: ReactNode }) {
+   return (
+-    <span className="@container block overflow-x-clip">
++    <span data-sliding-title className="block overflow-x-clip">
+       <span
+-        className="block truncate motion-safe:group-any-hover/sidebar-row:w-max motion-safe:group-any-hover/sidebar-row:animate-title-slide motion-safe:group-any-hover/sidebar-row:rtl:animate-title-slide-rtl"
+-        style={{ animationDuration: `${1.5 + props.title.length * 0.06}s` }}
++        className="relative block truncate motion-safe:group-any-hover/sidebar-row:w-max motion-safe:group-any-hover/sidebar-row:min-w-full motion-safe:group-any-hover/sidebar-row:animate-title-slide motion-safe:group-any-hover/sidebar-row:pe-0.5 motion-safe:group-any-hover/sidebar-row:rtl:animate-title-slide-rtl"
++        style={{ animationDuration: `${1.5 + props.title.length * 0.07}s` }}
+       >
+         {props.children}
+       </span>
+@@ -305,7 +329,7 @@ function AgentCount(props: { count: number; label: string }) {
+         <span
+           role="img"
+           aria-label={props.label}
+-          className="inline-flex shrink-0 items-center gap-1 text-secondary-label text-xs"
++          className="inline-flex shrink-0 items-center gap-0.5 text-secondary-label text-xs tabular-nums"
+         />
+       }
+       side="top"
+@@ -335,6 +359,24 @@ function GroupChatAgentCount(props: { environmentId: EnvironmentId; threadId: Th
+   );
+ }
+ 
++/** The agents and model keep their columns; the model shortens once the other stats are gone. */
++function CollapsedStats(props: { agents: ReactNode; model: ReactNode; rest: ReactNode }) {
++  return (
++    <span className="ms-1.5 flex min-w-0 flex-1 items-center gap-1.5">
++      <span className="flex shrink-0 empty:hidden @min-[17rem]/thread-line:min-w-7.5 @min-[17rem]/thread-line:empty:flex">
++        {props.agents}
++      </span>
++      {props.model}
++      {/* What has no room wraps onto a second line, which is cut off, so no icon shows in part. The
++          empty first item lets the first icon wrap too. It only grows: shrinking it would shave a
++          fraction off the model, enough to cut its last letter. */}
++      <span className="-ms-1.5 flex h-5 min-w-0 flex-1 flex-wrap content-start gap-x-1.5 overflow-clip *:h-5 before:h-5 before:w-0">
++        {props.rest}
++      </span>
++    </span>
++  );
++}
++
+ export function SidebarProviderStack(props: {
+   thread: SidebarThreadSummary;
+   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
+@@ -948,7 +990,11 @@ export function ThreadTopStatusLabel(props: {
+       {props.compact ? null : topStatus.label}
+       {durationStart !== null ? (
+         <span aria-hidden>
+-          <WorkingDuration environmentId={thread.environmentId} startedAt={durationStart} />
++          <WorkingDuration
++            environmentId={thread.environmentId}
++            startedAt={durationStart}
++            compact={props.compact}
++          />
+         </span>
+       ) : null}
+     </span>
+@@ -1521,7 +1567,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       className={cn(
+         "text-start text-sm transition-opacity motion-reduce:transition-none",
+         props.collapsed
+-          ? cn("basis-0 grow-[100]", variant === "outline" ? "min-w-[30%]" : "min-w-[40%]")
++          ? "min-w-0 flex-1"
+           : cn(
+               "min-w-0",
+               sidebarRowItemFlexClassName(
+@@ -1840,8 +1886,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           <span
+             aria-hidden
+             className={cn(
+-              "pointer-events-none inline-flex items-center gap-1",
+-              props.collapsed ? "min-w-0" : "shrink-0",
++              "pointer-events-none inline-flex items-center",
++              props.collapsed ? "min-w-0 gap-1" : "shrink-0 gap-1",
+             )}
+           >
+             {providerIcon}
+@@ -2009,6 +2055,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+     </div>
+   );
+   const titleLineItems = renderLine("middle", tokensFor("middle"));
++  const topItems = (shown: (id: SidebarRowItemId) => boolean) =>
++    renderLine(
++      "top",
++      props.layout.top.filter(({ id }) => shown(id)),
++    );
++  const collapsedStats = props.collapsed ? (
++    <CollapsedStats
++      agents={topItems((id) => id === "subagents")}
++      model={topItems((id) => id === "agents")}
++      rest={topItems((id) => !["projectIcon", "title", "subagents", "agents", "time"].includes(id))}
++    />
++  ) : null;
+   // Matches the rendered height so content-visibility reserves the right space before a row paints.
+   // A growing title is hinted at one line: a card that has not painted yet can be one line short.
+   // Summed in px at the 16px default, then set in rem so the card grows with the interface font
+@@ -2137,7 +2195,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           <div
+             className={
+               multiline
+-                ? cn("flex h-6 min-w-0 items-center", props.collapsed ? "gap-1.5" : "gap-2.5")
++                ? cn(
++                    "flex h-6 min-w-0 items-center",
++                    props.collapsed ? "@container/thread-line gap-1.5" : "gap-2.5",
++                  )
+                 : "contents"
+             }
+           >
+@@ -2158,30 +2219,30 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+                 ) : null}
+               </span>
+             )}
+-            {outline ? projectFavicon : null}
+-            {draftIndicator}
+-            {title}
+-            {outline ? (
+-              // The title keeps most of the line: a long machine name truncates first.
+-              <span
+-                className={cn(
+-                  "flex min-w-0 items-center gap-1.5",
+-                  props.collapsed ? COLLAPSED_STATS_CLASS_NAME : "max-w-[40%]",
+-                )}
+-              >
+-                {titleLineItems}
+-              </span>
+-            ) : multiline ? (
+-              props.collapsed ? (
+-                <span
+-                  className={cn("flex min-w-0 items-center gap-1.5", COLLAPSED_STATS_CLASS_NAME)}
+-                >
+-                  {titleLineItems}
++            {props.collapsed ? (
++              <>
++                <span className={COLLAPSED_LEAD_CLASS_NAME}>
++                  {outline ? projectFavicon : null}
++                  {draftIndicator}
++                  {title}
+                 </span>
+-              ) : (
+-                titleLineItems
+-              )
+-            ) : null}
++                {collapsedStats}
++              </>
++            ) : (
++              <>
++                {outline ? projectFavicon : null}
++                {draftIndicator}
++                {title}
++                {outline ? (
++                  // The title keeps most of the line: a long machine name truncates first.
++                  <span className="flex max-w-[40%] min-w-0 items-center gap-1.5">
++                    {titleLineItems}
++                  </span>
++                ) : multiline ? (
++                  titleLineItems
++                ) : null}
++              </>
++            )}
+             {pinIndicator}
+             {hostPressureIcon}
+             {panelSketch}
+@@ -2467,6 +2528,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+           <div
+             className={cn(
+               "flex min-w-0 gap-1.5",
++              props.collapsed && "@container/thread-line",
+               titleWraps && titleLine === "top" ? "h-10 items-start" : "h-5 items-center",
+             )}
+           >
+@@ -2478,26 +2540,27 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+                 LINE_BADGE_ROOM_CLASS_NAME,
+               )}
+             >
+-              {draftIndicator}
+-              {renderLine("top", topTokens.slice(0, leadingTopTokens))}
+-              {/* Left of the status slot, the pin would slide when hover swaps the
+-                  label for the wider row controls. */}
+-              {pinIndicator}
+-              {hostPressureIcon}
+               {props.collapsed ? (
+                 <>
+-                  {renderLine("top", topTokens.filter(isTitle))}
+-                  <span
+-                    className={cn("flex min-w-0 items-center gap-1.5", COLLAPSED_STATS_CLASS_NAME)}
+-                  >
+-                    {renderLine(
+-                      "top",
+-                      topTokens.slice(leadingTopTokens).filter((token) => !isTitle(token)),
+-                    )}
++                  <span className={COLLAPSED_LEAD_CLASS_NAME}>
++                    {draftIndicator}
++                    {renderLine("top", topTokens.slice(0, leadingTopTokens))}
++                    {pinIndicator}
++                    {hostPressureIcon}
++                    {renderLine("top", topTokens.filter(isTitle))}
+                   </span>
++                  {collapsedStats}
+                 </>
+               ) : (
+-                renderLine("top", topTokens.slice(leadingTopTokens))
++                <>
++                  {draftIndicator}
++                  {renderLine("top", topTokens.slice(0, leadingTopTokens))}
++                  {/* Left of the status slot, the pin would slide when hover swaps the
++                      label for the wider row controls. */}
++                  {pinIndicator}
++                  {hostPressureIcon}
++                  {renderLine("top", topTokens.slice(leadingTopTokens))}
++                </>
+               )}
+             </div>
+             {panelSketch}
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index f92344d8e45..b4ee685ac9c 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -370,24 +370,30 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
+       opacity: 1;
+     }
+   }
++  /* The offset is a share of the box and the shift a share of the text, so it ends on the last
++     letter even when the box changes size on the way. */
+   @keyframes title-slide {
+     0%,
+-    15% {
++    12% {
++      left: 0;
+       translate: 0;
+     }
+-    85%,
++    82%,
+     100% {
+-      translate: min(0px, 100cqw - 100%);
++      left: 100%;
++      translate: -100%;
+     }
+   }
+   @keyframes title-slide-rtl {
+     0%,
+-    15% {
++    12% {
++      right: 0;
+       translate: 0;
+     }
+-    85%,
++    82%,
+     100% {
+-      translate: max(0px, 100% - 100cqw);
++      right: 100%;
++      translate: 100%;
+     }
+   }
+   @keyframes step-in {
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index 3fa3414f8be..316c71a4642 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -112,6 +112,7 @@ test(
+         sketch: item.querySelector('[aria-label="Side by side"]') !== null,
+         words: item.innerText.split("\n").filter(Boolean).length,
+         height: item.offsetHeight,
++        name: item.querySelector<HTMLElement>("[data-sliding-title]")!.offsetWidth,
+       })),
+     );
+     expect(collapsed).toHaveLength(4);
+@@ -120,6 +121,7 @@ test(
+       expect(item.words).toBeGreaterThan(2);
+       expect(item.height).toBeLessThan(32);
+     }
++    expect(new Set(collapsed.map(({ name }) => name)).size).toBe(1);
+     await app.screenshot("split-groups-collapsed");
+     await screen.getByRole("button", "Expand all threads", { exact: true }).click();
+ 

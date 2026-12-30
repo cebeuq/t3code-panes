@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:28:36 -0500
+Subject: [PATCH 32/33] Show how many agents work in a group chat, keep its
+ names off the badge, and find members by their whole title
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../components/chat/GroupChatMessageRow.tsx   |  2 +-
+ .../components/sidebar/SidebarThreadRow.tsx   | 44 ++++++++++++++++++-
+ apps/web/src/groupChat.test.ts                |  5 +++
+ apps/web/src/groupChat.ts                     | 13 ++++--
+ 4 files changed, 58 insertions(+), 6 deletions(-)
+
+diff --git a/apps/web/src/components/chat/GroupChatMessageRow.tsx b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+index c39635a9a7a..90185c21b90 100644
+--- a/apps/web/src/components/chat/GroupChatMessageRow.tsx
++++ b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+@@ -52,7 +52,7 @@ export function GroupChatHeaderNames({ threadRef }: { threadRef: ScopedThreadRef
+   if (members.length === 0) return null;
+   return (
+     <span
+-      className="ms-3 hidden min-w-0 shrink-[999] truncate text-xs @md/breadcrumb:block"
++      className="mx-3 hidden min-w-0 shrink-[999] truncate text-xs @md/breadcrumb:block"
+       data-group-chat-names=""
+     >
+       {members.map((member, index) => (
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 5769c79f31e..f972e29713b 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -359,6 +359,32 @@ function GroupChatAgentCount(props: { environmentId: EnvironmentId; threadId: Th
+   );
+ }
+ 
++// The relay is done as soon as it passed a message on, so a room shows its agents' work instead.
++function GroupChatStatus(props: {
++  environmentId: EnvironmentId;
++  threadId: ThreadId;
++  compact?: boolean | undefined;
++  children: ReactNode;
++}) {
++  const gt = useGT();
++  const members = useGroupChatMembers(scopeThreadRef(props.environmentId, props.threadId));
++  const count = members.filter(({ state }) => state === "working").length;
++  if (count === 0) return props.children;
++  return (
++    <span
++      className="inline-flex items-center gap-1 font-medium text-info-foreground"
++      data-testid="group-chat-working"
++    >
++      <TopStatusIcon icon="working" />
++      {props.compact ? (
++        <span aria-label={gt`${{ count }} agents working`}>{count}</span>
++      ) : (
++        gt`${{ count }} working`
++      )}
++    </span>
++  );
++}
++
+ /** The agents and model keep their columns; the model shortens once the other stats are gone. */
+ function CollapsedStats(props: { agents: ReactNode; model: ReactNode; rest: ReactNode }) {
+   return (
+@@ -1816,7 +1842,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       <GroupChatAgentCount environmentId={thread.environmentId} threadId={thread.id} />
+     ) : null;
+   // The status takes the time's place, wherever the layout puts the time.
+-  const statusNode = pendingSync ? (
++  const ownStatusNode = pendingSync ? (
+     <PendingSyncLabel />
+   ) : topStatus ? (
+     props.collapsed ? (
+@@ -1825,6 +1851,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       <ThreadTopStatusLabel topStatus={topStatus} status={status} thread={thread} />
+     )
+   ) : null;
++  const showsAgentsWork =
++    isGroupChat(thread) &&
++    leaseLiveStatus &&
++    !pendingSync &&
++    (topStatus === null || topStatus.icon === "done" || topStatus.icon === "working");
++  const statusNode = showsAgentsWork ? (
++    <GroupChatStatus
++      environmentId={thread.environmentId}
++      threadId={thread.id}
++      compact={props.collapsed}
++    >
++      {ownStatusNode ?? activityTime}
++    </GroupChatStatus>
++  ) : (
++    ownStatusNode
++  );
+   const itemNode = (token: SidebarRowToken): ReactNode => {
+     switch (token.id) {
+       case "projectIcon":
+diff --git a/apps/web/src/groupChat.test.ts b/apps/web/src/groupChat.test.ts
+index fc0ae5bdd87..cd4c49cb916 100644
+--- a/apps/web/src/groupChat.test.ts
++++ b/apps/web/src/groupChat.test.ts
+@@ -29,6 +29,11 @@ it("calls members by name inside messages, but leaves code and strangers alone",
+   expect(
+     withMemberNames("@api-login, @milo and @mcp:1: ask @tests, @new-here, me@ada.com", members),
+   ).toBe("@Ada, @Milo and @Ada: ask @tests, @new-here, me@ada.com");
++  expect(
++    withMemberNames("@checkout-speed-and-server-18-successor hi", [
++      member("4", "Cody", "Checkout: speed and server-18 (successor)"),
++    ]),
++  ).toBe("@Cody hi");
+   expect(withMemberNames("use `@ada`\n```\n@milo\n```\n@zoe", members)).toBe(
+     "use `@ada`\n```\n@milo\n```\n@Zoe",
+   );
+diff --git a/apps/web/src/groupChat.ts b/apps/web/src/groupChat.ts
+index 503c5603bbc..523af29f01b 100644
+--- a/apps/web/src/groupChat.ts
++++ b/apps/web/src/groupChat.ts
+@@ -96,12 +96,15 @@ export function groupChatMembers(
+     .toSorted((a, b) => Number(b.head) - Number(a.head) || a.name.localeCompare(b.name));
+ }
+ 
+-/** What `@` finds a chat by outside the room: its title in lower case with dashes, as in the relay. */
+-export function groupChatName(title: string): string {
+-  const words = title
++const dashedTitle = (title: string) =>
++  title
+     .toLowerCase()
+     .replace(/[^a-z0-9]+/g, "-")
+     .replace(/^-+|-+$/g, "");
++
++/** What `@` finds a chat by outside the room: its title in lower case with dashes, as in the relay. */
++export function groupChatName(title: string): string {
++  const words = dashedTitle(title);
+   if (words.length <= 28) return words;
+   const cut = words.slice(0, 29).lastIndexOf("-");
+   return (cut > 0 ? words.slice(0, cut) : words.slice(0, 28)).replace(/^-+|-+$/g, "");
+@@ -124,7 +127,9 @@ export function withMemberNames(
+         (word.length > 30 && threadId.endsWith(`:${word}`)),
+     );
+     if (known) return known.name;
+-    const titled = members.filter(({ title }) => groupChatName(title) === word);
++    const titled = members.filter(
++      ({ title }) => groupChatName(title) === word || dashedTitle(title) === word,
++    );
+     return titled.length === 1 ? titled[0]!.name : null;
+   };
+   return text

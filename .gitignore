@@ -1,2 +1,5 @@
 .build/
+__pycache__/
+/groupchat/before.json
+/groupchat/settings-before.json
 .DS_Store

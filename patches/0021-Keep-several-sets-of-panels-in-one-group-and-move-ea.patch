@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cebeuq <144513033+cebeuq@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 23:07:34 -0800
-Subject: [PATCH 21/21] Keep several sets of panels in one group, and move each
+Subject: [PATCH 21/33] Keep several sets of panels in one group, and move each
  set as one
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

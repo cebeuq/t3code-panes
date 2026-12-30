@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:15:17 -0600
+Subject: [PATCH 23/33] Open no panel for a thread launched from a set arranged
+ in the app
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/SplitGroupSync.tsx | 12 +++++++-
+ apps/web/src/splitGroupSync.test.ts        | 23 ++++++++++++++-
+ apps/web/src/splitGroupSync.ts             | 34 +++++++++++++++++++---
+ 3 files changed, 63 insertions(+), 6 deletions(-)
+
+diff --git a/apps/web/src/components/SplitGroupSync.tsx b/apps/web/src/components/SplitGroupSync.tsx
+index 45c5f8e1743..9d6cb136512 100644
+--- a/apps/web/src/components/SplitGroupSync.tsx
++++ b/apps/web/src/components/SplitGroupSync.tsx
+@@ -46,6 +46,7 @@ const syncedThreadsAtom = Atom.make((get): readonly SyncedThread[] =>
+         key: scopedThreadKey(threadRef),
+         target: { kind: "server", threadRef },
+         title: thread.title,
++        createdAt: thread.createdAt,
+         group: thread.group ?? null,
+       };
+     }),
+@@ -86,6 +87,9 @@ export function SplitGroupSync() {
+     const result = await setGroup({ environmentId, input: { threadId, group, expectedGroup } });
+     if (result._tag !== "Failure" || waiting.current.get(thread.key) !== sent) return;
+     waiting.current.delete(thread.key);
++    // Another window made the same change first.
++    const shown = appAtomRegistry.get(syncedThreadsAtom).find(({ key }) => key === thread.key);
++    if ((shown?.group?.id ?? "") === sent.to) return;
+     toastManager.add({
+       type: "error",
+       title: gt`Some threads could not be updated`,
+@@ -102,7 +106,13 @@ export function SplitGroupSync() {
+     }
+     const groups = readSplitGroups();
+     const marks = readLocalStorageValue(marksKey, NO_MARKS, marksSchema);
+-    const next = syncSplitGroups({ groups, threads, marks, waiting: waiting.current });
++    const next = syncSplitGroups({
++      groups,
++      threads,
++      marks,
++      waiting: waiting.current,
++      now: Date.now(),
++    });
+     if (JSON.stringify(next.marks) !== JSON.stringify(marks))
+       writeLocalStorageValue(marksKey, next.marks, NO_MARKS, marksSchema);
+     for (const push of next.pushes) void send(push);
+diff --git a/apps/web/src/splitGroupSync.test.ts b/apps/web/src/splitGroupSync.test.ts
+index 014dde7939f..eda56e8812d 100644
+--- a/apps/web/src/splitGroupSync.test.ts
++++ b/apps/web/src/splitGroupSync.test.ts
+@@ -30,6 +30,7 @@ const thread = (id: string, group: string | null = null): SyncedThread => ({
+   key: key(id),
+   target: target(id),
+   title: `Title ${id}`,
++  createdAt: "2026-01-01T00:00:00.000Z",
+   group: group === null ? null : { id: group, name: "Team" },
+ });
+ const idsOf = (layout: Pick<SplitLayout, "panes">) =>
+@@ -54,7 +55,7 @@ function world(threads: SyncedThread[], groups: readonly SplitLayout[] = []) {
+     waiting,
+     sync(options?: { readonly slow?: boolean }) {
+       for (let round = 0; round < 5; round += 1) {
+-        const next = syncSplitGroups({ ...state, waiting });
++        const next = syncSplitGroups({ ...state, waiting, now: Date.parse("2026-02-01") });
+         state.groups = next.groups;
+         state.marks = next.marks;
+         state.sent += next.pushes.length;
+@@ -203,6 +204,26 @@ describe("split groups on the servers", () => {
+     ]);
+   });
+ 
++  it("opens no panel for a thread launched from a set arranged in the app", () => {
++    const layout = sideBySide("a", "b");
++    const app = world([thread("a"), thread("b")], [layout]);
++    app.sync();
++    const launched = {
++      ...thread("helper"),
++      createdAt: "2026-01-31T23:59:30.000Z",
++      group: app.state.threads[0]!.group,
++    };
++    app.state.threads = [...app.state.threads, launched];
++    app.sync();
++    expect(shape(app.state.groups)).toEqual([
++      { id: layout.groupId, sets: [["a", "b"]], all: ["a", "b", "helper"] },
++    ]);
++    expect(app.serverIds()).toMatchObject({ helper: layout.groupId });
++    app.server("helper", `${layout.groupId}--p1`);
++    app.sync();
++    expect(shape(app.state.groups)[0]!.sets).toEqual([["a", "b", "helper"]]);
++  });
++
+   it("keeps the number of a set when its threads change", () => {
+     const groups = [sideBySide("a", "b", "c")];
+     const id = groups[0]!.groupId!;
+diff --git a/apps/web/src/splitGroupSync.ts b/apps/web/src/splitGroupSync.ts
+index 3afbe7b5cb8..2ce9f137b32 100644
+--- a/apps/web/src/splitGroupSync.ts
++++ b/apps/web/src/splitGroupSync.ts
+@@ -42,6 +42,7 @@ export interface SyncedThread {
+   readonly key: string;
+   readonly target: Extract<ThreadRouteTarget, { kind: "server" }>;
+   readonly title: string;
++  readonly createdAt: string;
+   readonly group: ThreadGroup | null;
+ }
+ 
+@@ -61,6 +62,21 @@ export interface SplitGroupSent {
+   readonly to: string;
+ }
+ 
++const LAUNCH_MS = 2 * 60_000;
++
++/**
++ * T3 gives a launched or forked thread its source's whole group. In a set arranged in the app, whose
++ * name says so, that would open a panel nobody asked for. The thread joins the group alone instead.
++ */
++function withoutLaunchedSet(thread: SyncedThread, now: number): SyncedThread {
++  const { group } = thread;
++  if (!group || !SET_NAME.test(group.name) || now - Date.parse(thread.createdAt) > LAUNCH_MS)
++    return thread;
++  const { groupId, set } = parseSplitGroupId(group.id);
++  if (set === null) return thread;
++  return { ...thread, group: { ...group, id: groupId, name: group.name.replace(SET_NAME, "") } };
++}
++
+ const NO_MARK = { server: "", local: "" };
+ const same = (target: ThreadRouteTarget) => target;
+ const serverKeys = (set: Pick<SplitSet, "panes">) =>
+@@ -205,12 +221,20 @@ export function syncSplitGroups(input: {
+   readonly threads: readonly SyncedThread[];
+   readonly marks: SplitSyncMarks;
+   readonly waiting: ReadonlyMap<string, SplitGroupSent>;
++  readonly now: number;
+ }): {
+   readonly groups: readonly SplitLayout[];
+   readonly marks: SplitSyncMarks;
+   readonly pushes: readonly SplitGroupPush[];
+ } {
+-  const threads = new Map(input.threads.map((thread) => [thread.key, thread]));
++  const launched = new Map<string, SyncedThread>();
++  const current = input.threads.map((thread) => {
++    if (input.marks[thread.key]) return thread;
++    const alone = withoutLaunchedSet(thread, input.now);
++    if (alone !== thread) launched.set(thread.key, thread);
++    return alone;
++  });
++  const threads = new Map(current.map((thread) => [thread.key, thread]));
+   const markOf = (key: string) => input.marks[key] ?? NO_MARK;
+   const isWaiting = ({ key, group }: SyncedThread) => {
+     const sent = input.waiting.get(key);
+@@ -220,7 +244,7 @@ export function syncSplitGroups(input: {
+   const localIds = splitThreadIds(input.groups, (key) => markOf(key).server);
+   const arrived: SyncedThread[] = [];
+   const pushed = new Set<string>();
+-  for (const thread of input.threads) {
++  for (const thread of current) {
+     if (!isWaiting(thread) && (thread.group?.id ?? "") !== markOf(thread.key).server) {
+       if (localIds.get(thread.key) !== thread.group?.id) arrived.push(thread);
+     } else if ((localIds.get(thread.key) ?? "") !== markOf(thread.key).local) {
+@@ -240,7 +264,7 @@ export function syncSplitGroups(input: {
+     input.groups,
+   );
+   const ids = splitThreadIds(settled, serverId);
+-  const labels = splitGroupLabels(input.threads);
++  const labels = splitGroupLabels(current);
+   const made = new Map<string, string>();
+   const nameOf = (groupId: string) => {
+     const known = labels.get(groupId)?.name ?? made.get(groupId);
+@@ -255,7 +279,7 @@ export function syncSplitGroups(input: {
+   };
+   const marks: Record<string, { server: string; local: string }> = { ...input.marks };
+   const pushes: SplitGroupPush[] = [];
+-  for (const thread of input.threads) {
++  for (const thread of current) {
+     const { key } = thread;
+     const id = ids.get(key) ?? "";
+     const from = thread.group?.id ?? "";
+@@ -279,6 +303,8 @@ export function syncSplitGroups(input: {
+       });
+       server = id;
+     }
++    const inherited = launched.get(key);
++    if (inherited) pushes.push({ thread: inherited, group: thread.group });
+     if (server === "" && id === "" && from === "") delete marks[key];
+     else marks[key] = { server, local: id };
+   }

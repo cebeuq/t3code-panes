@@ -1,0 +1,1187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:23:34 -0600
+Subject: [PATCH 24/33] Draw a group chat of several agents as a native thread,
+ each with its own name
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/ChatView.tsx          |   1 +
+ .../components/ComposerPromptEditorTiptap.tsx |  12 +-
+ apps/web/src/components/SplitGroupSync.tsx    |   8 +-
+ apps/web/src/components/chat/ChatComposer.tsx |  27 ++-
+ .../components/chat/ComposerCommandMenu.tsx   |   2 +
+ .../components/chat/GroupChatMessageRow.tsx   | 226 ++++++++++++++++++
+ .../src/components/chat/MessagesTimeline.tsx  |   4 +
+ .../components/chat/ProviderInstanceIcon.tsx  |   9 +-
+ .../chat/ThreadDetailsPanel.browser.test.tsx  |   1 +
+ .../components/chat/ThreadDetailsPanel.tsx    |   5 +
+ .../components/chat/TimelineAssistantRows.tsx |   3 +
+ .../chat/TimelineUserMessageRow.tsx           |   7 +
+ .../components/chat/TimelineWorkGroupRows.tsx |   6 +-
+ .../components/chat/useComposerMenuItems.ts   |  55 +++++
+ .../components/chat/useComposerSelection.ts   |   4 +-
+ .../src/components/composerContextActions.ts  |   2 +
+ apps/web/src/groupChat.test.ts                |  34 +++
+ apps/web/src/groupChat.ts                     | 221 +++++++++++++++++
+ apps/web/src/groupChatProvider.ts             |   7 +
+ apps/web/src/hooks/useHandleNewThread.ts      |   6 +-
+ apps/web/src/splitGroupSync.test.ts           |  25 +-
+ apps/web/src/splitGroupSync.ts                |   6 +-
+ scripts/scenarios/split-group-sync.e2e.ts     |   6 +-
+ 23 files changed, 664 insertions(+), 13 deletions(-)
+ create mode 100644 apps/web/src/components/chat/GroupChatMessageRow.tsx
+ create mode 100644 apps/web/src/groupChat.test.ts
+ create mode 100644 apps/web/src/groupChat.ts
+ create mode 100644 apps/web/src/groupChatProvider.ts
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 7379618df05..b5169ebc89e 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -4807,6 +4807,7 @@ export default function ChatView(props: ChatViewProps) {
+                 />
+ 
+                 <ThreadDetailsPanel
++                  onOpenThread={onOpenRelatedThreadStable}
+                   anchor={threadPanelPopoverAnchorRef}
+                   handle={threadPanelPopoverHandle}
+                   forceNewWorktree={multipleModelSelections !== null}
+diff --git a/apps/web/src/components/ComposerPromptEditorTiptap.tsx b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+index faa597f3e3a..4c433143aaf 100644
+--- a/apps/web/src/components/ComposerPromptEditorTiptap.tsx
++++ b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+@@ -164,7 +164,7 @@ import {
+   isTimelineScrollKey,
+   type TimelineScrollKey,
+ } from "./chat/pageScrollController";
+-import { ContextChip } from "./ContextChip";
++import { ContextChip, ContextChipLabel } from "./ContextChip";
+ import {
+   ComposerContextActionsContext,
+   ComposerContextReferenceChip,
+@@ -427,6 +427,16 @@ function ComposerMentionNodeView({ node }: NodeViewProps) {
+   const nativeDrag = useNativeFileDrag(actions.environmentId, () =>
+     resolvePathLinkTarget(path, actions.cwd ?? ""),
+   );
++  const memberName = actions.memberName?.(path);
++  if (memberName) {
++    return (
++      <NodeViewWrapper as="span" className={CHIP_NODE_SELECTION_CLASS_NAME}>
++        <ContextChip kind="mention" contentEditable={false}>
++          <ContextChipLabel>@{memberName}</ContextChipLabel>
++        </ContextChip>
++      </NodeViewWrapper>
++    );
++  }
+   const chip = (
+     <ContextChip
+       {...nativeDrag}
+diff --git a/apps/web/src/components/SplitGroupSync.tsx b/apps/web/src/components/SplitGroupSync.tsx
+index 9d6cb136512..0845a8840f9 100644
+--- a/apps/web/src/components/SplitGroupSync.tsx
++++ b/apps/web/src/components/SplitGroupSync.tsx
+@@ -10,6 +10,7 @@ import { readLocalStorageValue, writeLocalStorageValue } from "../hooks/useLocal
+ import { useStableCallback } from "../hooks/useStableCallback";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+ import {
++  LAUNCH_JOIN_MS,
+   splitGroupLabels,
+   type SplitGroupPush,
+   type SplitGroupSent,
+@@ -73,6 +74,7 @@ export function SplitGroupSync() {
+   const gt = useGT();
+   const setGroup = useOrchestrationCommand(threadEnvironment.setGroup, { reportFailure: false });
+   const waiting = useRef(new Map<string, Sent>());
++  const ungrouped = useRef(new Set<string>());
+ 
+   const send = async ({ thread, group }: SplitGroupPush) => {
+     const earlier = waiting.current.get(thread.key);
+@@ -104,6 +106,9 @@ export function SplitGroupSync() {
+     for (const { key, group } of threads) {
+       if (waiting.current.get(key)?.to === (group?.id ?? "")) waiting.current.delete(key);
+     }
++    const now = Date.now();
++    for (const { key, group, createdAt } of threads)
++      if (!group && now - Date.parse(createdAt) > LAUNCH_JOIN_MS) ungrouped.current.add(key);
+     const groups = readSplitGroups();
+     const marks = readLocalStorageValue(marksKey, NO_MARKS, marksSchema);
+     const next = syncSplitGroups({
+@@ -111,7 +116,8 @@ export function SplitGroupSync() {
+       threads,
+       marks,
+       waiting: waiting.current,
+-      now: Date.now(),
++      ungrouped: ungrouped.current,
++      now,
+     });
+     if (JSON.stringify(next.marks) !== JSON.stringify(marks))
+       writeLocalStorageValue(marksKey, next.marks, NO_MARKS, marksSchema);
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 45c11d85e63..70b645131a1 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -128,6 +128,8 @@ import {
+   replaceTextRange,
+ } from "../../composer-logic";
+ import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
++import { useGroupChatMembers } from "../../groupChat";
++import { GROUP_CHAT_INSTANCE_ID } from "../../groupChatProvider";
+ import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
+ import { threadHasStarted } from "../../lib/chatThreadActions";
+ import {
+@@ -1033,6 +1035,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+         }
+       : {}),
+     openMention: (path: string) => useRightPanelStore.getState().openFile(routeThreadRef, path),
++    memberName: (mention: string) =>
++      groupChatMembers.find(({ name }) => name?.toLowerCase() === mention.toLowerCase())?.name ??
++      undefined,
+     expandVideo: (fileId: string) => {
+       const file = composerFiles.find((candidate) => candidate.id === fileId);
+       if (file && isVideoAttachment(file)) {
+@@ -1512,6 +1517,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     composerTerminalContexts.length === 0 &&
+     composerPreviewAnnotations.length === 0 &&
+     composerReviewComments.length === 0;
++  const groupChat = selectedInstanceId === GROUP_CHAT_INSTANCE_ID;
++  const groupChatMembers = useGroupChatMembers(
++    groupChat && activeThreadId ? scopeThreadRef(environmentId, activeThreadId) : null,
++  );
+   const linkedEnvironments = useLinkedEnvironments(environmentId);
+   const {
+     items: composerMenuItems,
+@@ -1543,6 +1552,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     workspaceSkillsScanning,
+     questionAttachmentTarget,
+     modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
++    groupChatMembers: groupChat ? groupChatMembers : null,
+   });
+ 
+   const composerMenuOpen = Boolean(composerTrigger);
+@@ -2759,6 +2769,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     }
+     if (item.type === "thread") {
+       if (trigger.kind !== "path") return;
++      if (item.mention !== undefined) {
++        const mention = `@${item.mention} `;
++        const mentionEnd = extendReplacementRangeForTrailingSpace(
++          snapshot.value,
++          trigger.rangeEnd,
++          mention,
++        );
++        const inserted = applyPromptReplacement(trigger.rangeStart, mentionEnd, mention, {
++          expectedText: snapshot.value.slice(trigger.rangeStart, mentionEnd),
++        });
++        if (inserted) setComposerHighlightedItemId(null);
++        return;
++      }
+       const shell = readThreadShell(item.thread);
+       if (!shell) return;
+       const record = threadContextRecord(item.thread, shell.title);
+@@ -5196,7 +5219,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                             ? gt`Choose a project above to start a thread`
+                             : showProviderUnavailable
+                               ? gt`Enable a provider in Settings to send a message`
+-                              : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
++                              : groupChat
++                                ? gt`Message everyone here. @ to name who should answer`
++                                : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+                     }
+                     placeholderSuffix={
+                       offeredPromptSuggestion !== null ? (
+diff --git a/apps/web/src/components/chat/ComposerCommandMenu.tsx b/apps/web/src/components/chat/ComposerCommandMenu.tsx
+index dd85aaa8eb7..5158d7f1a2a 100644
+--- a/apps/web/src/components/chat/ComposerCommandMenu.tsx
++++ b/apps/web/src/components/chat/ComposerCommandMenu.tsx
+@@ -83,6 +83,8 @@ export type ComposerCommandItem =
+       id: string;
+       type: "thread";
+       thread: ScopedThreadRef;
++      /** In a group chat: the name to write after `@` in place of a link to the thread. */
++      mention?: string;
+       label: string;
+       description: string;
+     }
+diff --git a/apps/web/src/components/chat/GroupChatMessageRow.tsx b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+new file mode 100644
+index 00000000000..b5c85b31742
+--- /dev/null
++++ b/apps/web/src/components/chat/GroupChatMessageRow.tsx
+@@ -0,0 +1,226 @@
++import { scopeThreadRef } from "@t3tools/client-runtime/environment";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import type { ProviderInstanceId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
++import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
++import { useGT } from "gt-react";
++import { use } from "react";
++
++import {
++  type GroupChatMember,
++  type GroupChatMemberState,
++  groupChatNameColor,
++  isGroupChat,
++  useGroupChatMembers,
++  useGroupChatSenderName,
++  withMemberNames,
++  withoutNameTags,
++} from "../../groupChat";
++import { useQuietThreadShellSelector } from "../../state/entities";
++import ChatMarkdown from "../ChatMarkdown";
++import { InlineButton } from "../ui/button";
++import { MessageCopyButton } from "./MessageCopyButton";
++import { ThreadDetailsControl } from "./ThreadDetailsControl";
++import { ThreadDetailsSection } from "./ThreadDetailsSection";
++import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
++import { MESSAGE_HEADING_LEVEL, TimelineRowTimestamp } from "./TimelineRowParts";
++import { EnvironmentSubagentAvatar } from "./V2LifecycleRow";
++
++const selectTitle = (shell: EnvironmentThreadShell | null) => shell?.title.trim() ?? "";
++const selectInstance = (shell: EnvironmentThreadShell | null): ProviderInstanceId | null =>
++  shell ? (shell.runtime?.providerInstanceId ?? shell.modelSelection.instanceId) : null;
++
++export function useIsGroupChat(threadRef: ScopedThreadRef | null): boolean {
++  return useQuietThreadShellSelector(threadRef, isGroupChat);
++}
++
++/** A message another chat's agent wrote in a room, drawn like an agent's own answer. */
++export function GroupChatMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
++  const ctx = use(TimelineRowCtx);
++  const gt = useGT();
++  const { message } = row;
++  const sender =
++    message.linkedSender ??
++    (message.senderThreadId === undefined
++      ? null
++      : scopeThreadRef(ctx.activeThreadEnvironmentId, message.senderThreadId));
++  const title = useQuietThreadShellSelector(sender, selectTitle);
++  const instance = useQuietThreadShellSelector(sender, selectInstance);
++  const members = useGroupChatMembers(ctx.threadRef);
++  const nickname = useGroupChatSenderName(ctx.threadRef, sender);
++  const name =
++    nickname ||
++    title ||
++    message.linkedSender?.title.trim() ||
++    gt({ context: "sender of a message from another agent" })`Agent`;
++  return (
++    <div className="group/timeline-row min-w-0 px-1 py-0.5" data-group-chat-message="">
++      <div className="mb-1 flex min-h-5 min-w-0 items-center gap-2">
++        {sender && instance ? (
++          <EnvironmentSubagentAvatar
++            environmentId={sender.environmentId}
++            providerInstanceId={instance}
++            plain
++          />
++        ) : null}
++        <h3 className="flex min-w-0 text-sm font-medium">
++          {sender && title ? (
++            <InlineButton
++              onClick={() => ctx.onOpenThread(sender.threadId, sender.environmentId)}
++              className="min-w-0"
++            >
++              <span className="truncate" style={{ color: groupChatNameColor(sender) }}>
++                {name}
++              </span>
++            </InlineButton>
++          ) : (
++            <span className="truncate text-muted-foreground">{name}</span>
++          )}
++        </h3>
++        {nickname && title ? (
++          <span className="min-w-0 truncate text-xs text-muted-foreground">{title}</span>
++        ) : null}
++        <TimelineRowTimestamp
++          alwaysVisible
++          createdAt={message.createdAt}
++          timestampFormat={ctx.timestampFormat}
++        />
++        <span className="ms-auto opacity-0 group-focus-within/timeline-row:opacity-100 group-hover/timeline-row:opacity-100 pointer-coarse:opacity-100">
++          <MessageCopyButton text={message.text} variant="ghost" />
++        </span>
++      </div>
++      <div data-thread-find-text="true">
++        <ChatMarkdown
++          text={withMemberNames(message.text, members)}
++          previewMarkdownFences
++          cwd={ctx.markdownCwd}
++          threadRef={ctx.threadRef ?? undefined}
++          lineBreaks={shouldPreserveAssistantLineBreaks(message.text)}
++          skills={ctx.skills}
++          headingLevelOffset={MESSAGE_HEADING_LEVEL}
++          onRunShellCommand={ctx.onRunShellCommand}
++          onImageExpand={ctx.onImageExpand}
++        />
++      </div>
++    </div>
++  );
++}
++
++/** What the room itself has to say, such as that nobody else is here yet. */
++export function GroupChatNotice({ text }: { text: string }) {
++  const shown = withoutNameTags(text);
++  if (shown === "") return null;
++  return (
++    <p
++      className="px-1 text-center text-xs text-balance whitespace-pre-line text-muted-foreground"
++      data-group-chat-notice=""
++    >
++      {shown}
++    </p>
++  );
++}
++
++const memberName = (member: GroupChatMember) => member.name ?? member.title;
++
++function names(members: ReadonlyArray<GroupChatMember>) {
++  return new Intl.ListFormat(undefined, { type: "conjunction" }).format(members.map(memberName));
++}
++
++/** Under the last message: who is at work, and who cannot answer until something is done. */
++export function GroupChatActivity({ threadRef }: { threadRef: ScopedThreadRef | null }) {
++  const gt = useGT();
++  const ctx = use(TimelineRowCtx);
++  const members = useGroupChatMembers(threadRef);
++  const working = members.filter((member) => member.state === "working");
++  const stuck = members.filter((member) => member.state !== "working" && member.state !== "ready");
++  if (working.length === 0 && stuck.length === 0) return null;
++  return (
++    <div className="messages-timeline-row-frame">
++      <div
++        className="chat-content-lane flex flex-col items-start gap-1 px-1 pb-2 text-sm text-muted-foreground"
++        data-group-chat-activity=""
++      >
++        {stuck.map((member) => (
++          <InlineButton
++            key={member.threadId}
++            onClick={() => ctx.onOpenThread(member.threadId, ctx.activeThreadEnvironmentId)}
++          >
++            {member.state === "asking"
++              ? gt`${{ name: memberName(member) }} is waiting for your answer`
++              : member.state === "limited"
++                ? gt`${{ name: memberName(member) }} is at its usage limit`
++                : gt`${{ name: memberName(member) }} stopped with an error`}
++          </InlineButton>
++        ))}
++        {working.length === 0 ? null : (
++          <span>
++            {working.length > 3
++              ? gt`${{ count: working.length }} agents are working`
++              : working.length === 1
++                ? gt`${{ name: names(working) }} is working`
++                : gt`${{ names: names(working) }} are working`}
++          </span>
++        )}
++      </div>
++    </div>
++  );
++}
++
++function GroupChatMemberStatus({ state }: { state: GroupChatMemberState }) {
++  const gt = useGT();
++  if (state === "ready") return null;
++  return (
++    <span className="shrink-0 text-xs font-normal text-muted-foreground">
++      {state === "working"
++        ? gt`Working`
++        : state === "asking"
++          ? gt({ context: "thread status: needs user input" })`Input`
++          : state === "limited"
++            ? gt({ context: "thread status: usage limited" })`Limited`
++            : gt({ context: "thread status" })`Failed`}
++    </span>
++  );
++}
++
++/** The thread card's list of who is in the room. */
++export function GroupChatMembers({
++  threadRef,
++  onOpenThread,
++}: {
++  threadRef: ScopedThreadRef;
++  onOpenThread: (threadId: ThreadId) => void;
++}) {
++  const gt = useGT();
++  const members = useGroupChatMembers(threadRef);
++  if (members.length === 0) return null;
++  return (
++    <ThreadDetailsSection
++      headingId="thread-details-group-chat-heading"
++      title={gt`In this chat · ${{ count: members.length }}`}
++    >
++      <ul className="flex max-h-64 flex-col overflow-y-auto">
++        {members.map((member) => {
++          return (
++            <li key={member.threadId}>
++              <ThreadDetailsControl onClick={() => onOpenThread(member.threadId)}>
++                <EnvironmentSubagentAvatar
++                  environmentId={threadRef.environmentId}
++                  providerInstanceId={member.providerInstanceId}
++                  plain
++                />
++                <span className="min-w-0 flex-1 truncate">
++                  {memberName(member)}
++                  {member.name ? (
++                    <span className="ms-2 text-xs font-normal text-muted-foreground">
++                      {member.title}
++                    </span>
++                  ) : null}
++                </span>
++                <GroupChatMemberStatus state={member.state} />
++              </ThreadDetailsControl>
++            </li>
++          );
++        })}
++      </ul>
++    </ThreadDetailsSection>
++  );
++}
+diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
+index 6bfc3674cd3..e70372b42d9 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -151,6 +151,7 @@ import {
+ } from "./TimelineWorkGroupRows";
+ import { ViewedImagesTimelineRow } from "./TimelineWorkEntryRow";
+ import { UserMessageRow } from "./TimelineUserMessageRow";
++import { GroupChatActivity } from "./GroupChatMessageRow";
+ import {
+   AssistantTimelineRow,
+   AssistantMetaTimelineRow,
+@@ -1845,6 +1846,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
+       status={footerStatus}
+     >
+       {gapControls(null)}
++      <TimelineRowCtx value={sharedState}>
++        <GroupChatActivity threadRef={citationThreadRef} />
++      </TimelineRowCtx>
+       {footer}
+       {unmatchedPendingApprovals.length > 0 ? (
+         <TimelineRowCtx value={sharedState}>
+diff --git a/apps/web/src/components/chat/ProviderInstanceIcon.tsx b/apps/web/src/components/chat/ProviderInstanceIcon.tsx
+index 52f43d2f493..94bb3c67c43 100644
+--- a/apps/web/src/components/chat/ProviderInstanceIcon.tsx
++++ b/apps/web/src/components/chat/ProviderInstanceIcon.tsx
+@@ -1,3 +1,4 @@
++import { UsersIcon } from "lucide-react";
+ import { type CSSProperties, memo } from "react";
+ 
+ import {
+@@ -19,6 +20,7 @@ import {
+   OpenRouterIcon,
+ } from "../Icons";
+ 
++import { GROUP_CHAT_NAME } from "~/groupChatProvider";
+ import { cn } from "~/lib/utils";
+ import { providerClients } from "../settings/providerDriverMeta";
+ import { ProviderPackageIcon } from "./ProviderPackageIcon";
+@@ -122,6 +124,7 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
+   const badgeContent = props.badgeContent ?? "initials";
+   const iconClassName = cn(props.size === "compact" && "size-3.5", props.iconClassName);
+   const isAcpRegistry = props.driverKind === "acpRegistry";
++  const isGroupChat = isAcpRegistry && props.displayName === GROUP_CHAT_NAME;
+   // A custom OpenAI-compatible endpoint has no brand: show its name, marked with the protocol.
+   const isCustomEndpoint = props.driverKind === "openaiCompatible";
+   const [firstGlyph, ...restGlyphs] = isCustomEndpoint
+@@ -140,7 +143,7 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
+   const corner = placement === "corner";
+   const inline = placement === "inline";
+   const initialsTab =
+-    !isCustomEndpoint && props.showBadge && badgeContent === "initials" ? (
++    !isCustomEndpoint && !isGroupChat && props.showBadge && badgeContent === "initials" ? (
+       <span
+         className={cn(
+           "pointer-events-none z-30 flex shrink-0 items-center justify-center font-bold leading-none tracking-wide whitespace-nowrap",
+@@ -184,7 +187,9 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
+       style={accentStyle}
+       data-provider-accent-color={accentColor}
+     >
+-      {isAcpRegistry ? (
++      {isGroupChat ? (
++        <UsersIcon className={cn("size-5 shrink-0", iconClassName)} aria-hidden />
++      ) : isAcpRegistry ? (
+         <AcpRegistryAgentIcon
+           className={cn("size-5 rounded-none bg-transparent", iconClassName)}
+           fallbackClassName="size-full"
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
+index 48281767087..e422b90099a 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
+@@ -327,6 +327,7 @@ function Panel({
+         }}
+       >
+         <ThreadDetailsPanel
++          onOpenThread={() => undefined}
+           anchor={fixture.anchor}
+           handle={fixture.handle}
+           environmentId={threadRef.environmentId}
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+index d26e4a1bc00..06f84448b8b 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -18,6 +18,7 @@ import GitActionsControl from "../GitActionsControl";
+ import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
+ import { T } from "gt-react";
+ import { useState, type ComponentProps, type ReactNode } from "react";
++import { GroupChatMembers } from "./GroupChatMessageRow";
+ import { ThreadDetailsCard } from "./ThreadDetailsCard";
+ import { OpenInPicker } from "./OpenInPicker";
+ import { ThreadDetailsMachineLoad } from "./ThreadDetailsMachineLoad";
+@@ -104,6 +105,7 @@ interface ThreadDetailsPanelProps extends Pick<
+   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
+   usage: ThreadDetailsUsageInput;
+   taskList: TaskListPlan | null;
++  onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
+ }
+ 
+ const scratchWorkspaceRootAtomFamily = Atom.family((environmentId: EnvironmentId) =>
+@@ -360,6 +362,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+         return (
+           <>
+             <div className="group/details-items">
++              {props.isServerThread ? (
++                <GroupChatMembers threadRef={activeThreadRef} onOpenThread={props.onOpenThread} />
++              ) : null}
+               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
+ 
+               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 83285b43c88..563fbacd494 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -34,10 +34,12 @@ import { useV2ItemSupport } from "../../state/v2ItemSupport";
+ import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
+ import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
++import { GroupChatNotice, useIsGroupChat } from "./GroupChatMessageRow";
+ 
+ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+   const ctx = use(TimelineRowCtx);
+   const gt = useGT();
++  const groupChat = useIsGroupChat(ctx.threadRef);
+   // The timeline holds a streaming message's row while only its text grows.
+   const liveText = useAssistantMessageText(
+     row.message.streaming ? ctx.threadRef : null,
+@@ -49,6 +51,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+     !row.message.streaming && !row.suppressEmptyResponse && text.trim().length === 0
+       ? gt`(empty response)`
+       : text;
++  if (groupChat) return <GroupChatNotice text={text} />;
+ 
+   return (
+     <>
+diff --git a/apps/web/src/components/chat/TimelineUserMessageRow.tsx b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
+index 57807912927..291b13ff522 100644
+--- a/apps/web/src/components/chat/TimelineUserMessageRow.tsx
++++ b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
+@@ -66,6 +66,7 @@ import {
+   SNAP_SHOT_ATTACHMENT_FRAME_CLASS,
+   SnapShotAttachmentDetails,
+ } from "./SnapShotAttachmentDetails";
++import { GroupChatMessageRow, useIsGroupChat } from "./GroupChatMessageRow";
+ import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
+ import { MessageCopyButton } from "./MessageCopyButton";
+ import { promptLinkFor } from "../promptLinks/copyPromptLink";
+@@ -390,6 +391,7 @@ function UserVideoAttachment({
+ 
+ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+   const ctx = use(TimelineRowCtx);
++  const groupChat = useIsGroupChat(ctx.threadRef);
+   const item = row.projectedItem?.item;
+   const modelSwitch = item?.type === "user_message" ? item.modelSwitch : undefined;
+   const note = useModelSwitchNote(ctx.activeThreadEnvironmentId, modelSwitch);
+@@ -418,6 +420,8 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
+         </>
+       ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
+         <AutomationMessageRow row={row} note={note} />
++      ) : groupChat && resolveUserMessagePresentation(row.message).attribution === "agent" ? (
++        <GroupChatMessageRow row={row} />
+       ) : (
+         <UserTimelineRow row={row} note={note} />
+       )}
+@@ -1431,6 +1435,9 @@ function RevertUserMessageButton({
+   const ctx = use(TimelineRowCtx);
+   const activity = use(TimelineRowActivityCtx);
+   const gt = useGT();
++  const groupChat = useIsGroupChat(ctx.threadRef);
++  // The agents have the message already, and reverting files would undo all of their work.
++  if (groupChat) return null;
+ 
+   return (
+     <SharedTooltipTrigger
+diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+index c5607a2a8ab..190c5572614 100644
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -38,6 +38,7 @@ import {
+ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+ import { Spinner } from "../ui/spinner";
+ import { WorktreeSetupCard } from "./WorktreeSetupCard";
++import { useIsGroupChat } from "./GroupChatMessageRow";
+ import { cn } from "~/lib/utils";
+ import { type TimestampFormat } from "@t3tools/contracts/settings";
+ import {
+@@ -403,9 +404,10 @@ export function WorkDisclosure({
+ }
+ 
+ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
+-  const { onToggleWorkGroup } = use(TimelineRowCtx);
++  const { onToggleWorkGroup, threadRef } = use(TimelineRowCtx);
+   const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
+     use(TimelineRowActivityCtx);
++  const groupChat = useIsGroupChat(threadRef);
+   const compacting = row.compacting === true || isCompacting;
+   const shimmer = isPreparingWorktree || compacting;
+   const label = isPreparingWorktree ? (
+@@ -420,6 +422,8 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
+     <T>Working...</T>
+   );
+   const agents = row.agents;
++  // A room only passes messages on; the line below the messages says which agents work.
++  if (groupChat) return null;
+   return (
+     <div className="border-b border-border/60 pb-2 pt-1">
+       <div
+diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
+index 2eff15d3f70..aa2dd2c10f3 100644
+--- a/apps/web/src/components/chat/useComposerMenuItems.ts
++++ b/apps/web/src/components/chat/useComposerMenuItems.ts
+@@ -59,6 +59,7 @@ import {
+   slashCommandItemsForPromptPosition,
+ } from "./composerSlashCommandSearch";
+ import { threadOpens } from "~/state/threadOpens";
++import { type GroupChatMember, groupChatName, isGroupChat } from "../../groupChat";
+ 
+ const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
+ const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
+@@ -68,6 +69,8 @@ const SIDE_COMMAND_DESCRIPTION = msg("Ask a side question in a new side chat");
+ const BTW_COMMAND_DESCRIPTION = msg("Same as /side");
+ const FORK_COMMAND_DESCRIPTION = msg("Fork from the last response");
+ const CLEAR_COMMAND_DESCRIPTION = msg("Start a fresh session; earlier messages stay visible");
++const GROUP_CHAT_MEMBER_DESCRIPTION = msg("In this chat");
++const GROUP_CHAT_THREAD_DESCRIPTION = msg({ context: "noun, search result type" })`Thread`;
+ const EMPTY_PULL_REQUEST_LIST_TARGETS: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>> =
+   [];
+ 
+@@ -94,6 +97,7 @@ export function useComposerMenuItems({
+   workspaceSkillsScanning,
+   questionAttachmentTarget,
+   modelMentions,
++  groupChatMembers,
+ }: {
+   readonly composerTrigger: ComposerTrigger | null;
+   readonly environmentId: EnvironmentId;
+@@ -119,6 +123,8 @@ export function useComposerMenuItems({
+     readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+     readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
+   };
++  /** The agents in this chat, or null when it is no group chat. */
++  readonly groupChatMembers: ReadonlyArray<GroupChatMember> | null;
+ }) {
+   const gt = useGT();
+   const messages = useMessages();
+@@ -226,7 +232,54 @@ export function useComposerMenuItems({
+   const items = ((): ComposerCommandItem[] => {
+     if (!composerTrigger) return [];
+     if (composerTrigger.kind === "path") {
++      const query = composerTrigger.query.trim().toLowerCase();
++      const members = (groupChatMembers ?? []).filter(
++        ({ name, title }) =>
++          name?.toLowerCase().startsWith(query) ||
++          title.toLowerCase().includes(query) ||
++          groupChatName(title).includes(query),
++      );
++      // The search below reads titles, and names in a group chat have dashes: `@busy-c`.
++      const named =
++        groupChatMembers === null || !query.includes("-")
++          ? []
++          : environmentThreadShells
++              .filter(
++                (shell) =>
++                  shell.environmentId === environmentId &&
++                  shell.archivedAt === null &&
++                  shell.id !== activeThreadId &&
++                  !members.some((member) => member.threadId === shell.id) &&
++                  groupChatName(shell.title).includes(query),
++              )
++              .slice(0, 5);
++      // Listed above, or a group chat itself, which cannot join another one.
++      const skipped = new Set<string>([
++        ...members.map((member) => member.threadId),
++        ...named.map((shell) => shell.id),
++        ...(groupChatMembers === null
++          ? []
++          : environmentThreadShells.filter(isGroupChat).map((shell) => shell.id)),
++      ]);
+       return [
++        ...members.map((member) => ({
++          id: `thread:${environmentId}:${member.threadId}`,
++          type: "thread" as const,
++          thread: { environmentId, threadId: member.threadId },
++          label: member.name ?? member.title,
++          description:
++            member.name === null ? messages(GROUP_CHAT_MEMBER_DESCRIPTION) : member.title,
++          ...(member.name === null ? {} : { mention: member.name.toLowerCase() }),
++        })),
++        ...named
++          .filter((shell) => !isGroupChat(shell))
++          .map((shell) => ({
++            id: `thread:${environmentId}:${shell.id}`,
++            type: "thread" as const,
++            thread: { environmentId, threadId: shell.id },
++            label: shell.title,
++            description: messages(GROUP_CHAT_THREAD_DESCRIPTION),
++          })),
+         ...matchComposerThreadItems(
+           {
+             shells: environmentThreadShells,
+@@ -238,6 +291,8 @@ export function useComposerMenuItems({
+             threadOpens,
+           },
+           messages,
++        ).filter(
++          ({ thread }) => thread.environmentId !== environmentId || !skipped.has(thread.threadId),
+         ),
+         // An answer to an agent's question carries thread links, not machines.
+         ...(questionAttachmentTarget === null && offersMachines
+diff --git a/apps/web/src/components/chat/useComposerSelection.ts b/apps/web/src/components/chat/useComposerSelection.ts
+index e8e9749a93c..ecd31bb3b32 100644
+--- a/apps/web/src/components/chat/useComposerSelection.ts
++++ b/apps/web/src/components/chat/useComposerSelection.ts
+@@ -31,6 +31,7 @@ import {
+   useComposerDraftStore,
+ } from "../../composerDraftStore";
+ import { cancelHeldComposerSend } from "./preparingComposerImages";
++import { GROUP_CHAT_INSTANCE_ID } from "../../groupChatProvider";
+ import {
+   getStartedThreadModelChangeBlockReason,
+   deriveLockedProvider,
+@@ -246,7 +247,8 @@ export function useComposerSelection(input: ComposerSelectionInput) {
+       explicit: true,
+       replaceOptions: true,
+     });
+-    setStickyComposerModelSelection(nextModelSelection);
++    // The next new chat should be with an agent again.
++    if (instanceId !== GROUP_CHAT_INSTANCE_ID) setStickyComposerModelSelection(nextModelSelection);
+     if (!isLocalDraftThread) applyThreadModelPick(composerDraftTarget);
+     if (options?.focusComposer !== false) scheduleComposerFocus();
+   };
+diff --git a/apps/web/src/components/composerContextActions.ts b/apps/web/src/components/composerContextActions.ts
+index 7725fac210c..ac760d5baf0 100644
+--- a/apps/web/src/components/composerContextActions.ts
++++ b/apps/web/src/components/composerContextActions.ts
+@@ -10,6 +10,8 @@ export interface ComposerContextActions {
+   openFile: (fileId: string) => void;
+   retryFileUpload?: (fileId: string) => void;
+   openMention: (path: string) => void;
++  /** In a group chat: the member an `@` word names, which is then no file. */
++  memberName?: (mention: string) => string | undefined;
+   openPullRequest: (event: MouseEvent<HTMLElement>, url: string) => void;
+ }
+ 
+diff --git a/apps/web/src/groupChat.test.ts b/apps/web/src/groupChat.test.ts
+new file mode 100644
+index 00000000000..0679e431b80
+--- /dev/null
++++ b/apps/web/src/groupChat.test.ts
+@@ -0,0 +1,34 @@
++import { ThreadId } from "@t3tools/contracts";
++import { expect, it } from "vite-plus/test";
++
++import { groupChatNames, withMemberNames, withoutNameTags } from "./groupChat";
++
++it("reads the names the group chat program writes, and hides their ids", () => {
++  const joined = "Ada (Web) (old), Milo (Tests) joined<!--mcp:1=Ada--><!--2=Milo-->";
++  expect(withoutNameTags(joined)).toBe("Ada (Web) (old), Milo (Tests) joined");
++  expect(withoutNameTags("<!--mcp:1=Ada--><!--2=Milo-->")).toBe("");
++  expect(Object.fromEntries(groupChatNames([joined, "Ada (Web) left<!--mcp:1=-->"]))).toEqual({
++    "mcp:1": { name: "Ada", here: false },
++    "2": { name: "Milo", here: true },
++  });
++});
++
++it("calls members by name inside messages, but leaves code and strangers alone", () => {
++  const member = (id: string, name: string | null, title: string) => ({
++    threadId: ThreadId.make(id),
++    name,
++    title,
++  });
++  const members = [
++    member("mcp:1", "Ada", "API: login"),
++    member("2", "Milo", "Tests"),
++    member("3", "Zoe", "Tests"),
++    member("4", null, "New here"),
++  ];
++  expect(
++    withMemberNames("@api-login, @milo and @mcp:1: ask @tests, @new-here, me@ada.com", members),
++  ).toBe("@Ada, @Milo and @Ada: ask @tests, @new-here, me@ada.com");
++  expect(withMemberNames("use `@ada`\n```\n@milo\n```\n@zoe", members)).toBe(
++    "use `@ada`\n```\n@milo\n```\n@Zoe",
++  );
++});
+diff --git a/apps/web/src/groupChat.ts b/apps/web/src/groupChat.ts
+new file mode 100644
+index 00000000000..9473d5c6111
+--- /dev/null
++++ b/apps/web/src/groupChat.ts
+@@ -0,0 +1,221 @@
++import { useAtomValue } from "@effect/atom-react";
++import { scopedThreadKey } from "@t3tools/client-runtime/environment";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
++import { resolveThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
++import {
++  EnvironmentId,
++  ProviderInstanceId,
++  type ScopedThreadRef,
++  ThreadId,
++} from "@t3tools/contracts";
++import { Atom } from "effect/reactivity";
++
++import { GROUP_CHAT_INSTANCE_ID } from "./groupChatProvider";
++import { parseSplitGroupId } from "./splitGroupSync";
++import { environmentThreadDetails, environmentThreadShells } from "./state/threads";
++
++export interface GroupChatMember {
++  readonly threadId: ThreadId;
++  /** The first name the relay gave this agent, or null before the chat's first message. */
++  readonly name: string | null;
++  readonly title: string;
++  readonly providerInstanceId: ProviderInstanceId;
++  readonly state: GroupChatMemberState;
++}
++
++/** `asking` waits for the user, and gets the room's messages only after that. */
++export type GroupChatMemberState = "working" | "asking" | "limited" | "failed" | "ready";
++
++function memberState(thread: EnvironmentThreadShell): GroupChatMemberState {
++  const status = resolveThreadListStatus(thread);
++  if (status === "approval" || status === "input" || status === "action") return "asking";
++  if (status === "limited" || status === "failed") return status;
++  return isThreadWorking(thread) ? "working" : "ready";
++}
++
++const NO_MEMBERS: ReadonlyArray<GroupChatMember> = Object.freeze([]);
++
++export const isGroupChat = (
++  shell: Pick<EnvironmentThreadShell, "modelSelection"> | null | undefined,
++) => shell?.modelSelection.instanceId === GROUP_CHAT_INSTANCE_ID;
++
++/** The relay's own messages carry `<!--thread id=Name-->`, with no name for someone who left. */
++const NAME_TAG = /<!--([^\s=]+)=([A-Za-z0-9]*)-->/g;
++
++export const withoutNameTags = (text: string) => text.replace(NAME_TAG, "").trim();
++
++interface GroupChatName {
++  readonly name: string;
++  /** False once they left: what they wrote keeps their name. */
++  readonly here: boolean;
++}
++
++export function groupChatNames(notices: ReadonlyArray<string>): ReadonlyMap<string, GroupChatName> {
++  const names = new Map<string, GroupChatName>();
++  for (const notice of notices)
++    for (const [, id = "", name = ""] of notice.matchAll(NAME_TAG)) {
++      const known = name || names.get(id)?.name;
++      if (known) names.set(id, { name: known, here: name !== "" });
++    }
++  return names;
++}
++
++/** Who is in the room: the chats in its group, and whoever the relay named. */
++export function groupChatMembers(
++  room: Pick<EnvironmentThreadShell, "id" | "group">,
++  threads: ReadonlyArray<EnvironmentThreadShell>,
++  names: ReadonlyMap<string, GroupChatName>,
++): ReadonlyArray<GroupChatMember> {
++  const groupId = room.group ? parseSplitGroupId(room.group.id).groupId : null;
++  return threads
++    .filter(
++      (thread) =>
++        thread.id !== room.id &&
++        thread.archivedAt === null &&
++        !isGroupChat(thread) &&
++        (names.get(thread.id)?.here ||
++          (groupId !== null &&
++            thread.group != null &&
++            parseSplitGroupId(thread.group.id).groupId === groupId)),
++    )
++    .map((thread) => ({
++      threadId: thread.id,
++      name: names.get(thread.id)?.name ?? null,
++      title: thread.title,
++      providerInstanceId: thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId,
++      state: memberState(thread),
++    }))
++    .toSorted(
++      (a, b) =>
++        (a.name ?? a.title).localeCompare(b.name ?? b.title) ||
++        a.threadId.localeCompare(b.threadId),
++    );
++}
++
++/** What `@` finds a chat by outside the room: its title in lower case with dashes, as in the relay. */
++export function groupChatName(title: string): string {
++  const words = title
++    .toLowerCase()
++    .replace(/[^a-z0-9]+/g, "-")
++    .replace(/^-+|-+$/g, "");
++  if (words.length <= 28) return words;
++  const cut = words.slice(0, 29).lastIndexOf("-");
++  return (cut > 0 ? words.slice(0, cut) : words.slice(0, 28)).replace(/^-+|-+$/g, "");
++}
++
++const CODE = /(```[\s\S]*?(?:```|$)|`[^`\n]*`)/;
++const MENTION = /(?<![\w@/.])@([a-z0-9](?:[a-z0-9:-]*[a-z0-9])?)/gi;
++
++/** The text with members called by name, also where the writer only had a title or an id. */
++export function withMemberNames(
++  text: string,
++  members: ReadonlyArray<Pick<GroupChatMember, "threadId" | "name" | "title">>,
++): string {
++  if (!text.includes("@")) return text;
++  const nameOf = (word: string) => {
++    const known = members.find(
++      ({ name, threadId }) =>
++        word === name?.toLowerCase() ||
++        word === threadId ||
++        (word.length > 30 && threadId.endsWith(`:${word}`)),
++    );
++    if (known) return known.name;
++    const titled = members.filter(({ title }) => groupChatName(title) === word);
++    return titled.length === 1 ? titled[0]!.name : null;
++  };
++  return text
++    .split(CODE)
++    .map((part, index) =>
++      index % 2 === 1
++        ? part
++        : part.replace(MENTION, (mention, word: string) => {
++            const name = nameOf(word.toLowerCase());
++            return name ? `@${name}` : mention;
++          }),
++    )
++    .join("");
++}
++
++const sameMembers = (a: ReadonlyArray<GroupChatMember>, b: ReadonlyArray<GroupChatMember>) =>
++  a.length === b.length &&
++  a.every((member, index) => {
++    const other = b[index]!;
++    return (
++      member.threadId === other.threadId &&
++      member.name === other.name &&
++      member.title === other.title &&
++      member.providerInstanceId === other.providerInstanceId &&
++      member.state === other.state
++    );
++  });
++
++const sameNames = (a: ReadonlyMap<string, GroupChatName>, b: ReadonlyMap<string, GroupChatName>) =>
++  a.size === b.size &&
++  [...a].every(([id, { name, here }]) => b.get(id)?.name === name && b.get(id)?.here === here);
++
++const roomKey = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
++
++function roomRef(key: string): ScopedThreadRef {
++  const [environmentId = "", threadId = ""] = JSON.parse(key) as ReadonlyArray<string>;
++  return {
++    environmentId: EnvironmentId.make(environmentId),
++    threadId: ThreadId.make(threadId),
++  };
++}
++
++const namesAtom = Atom.family((key: string) =>
++  Atom.make((get) =>
++    groupChatNames(
++      get(environmentThreadDetails.timelineVisibleTurnItemsAtom(roomRef(key))).flatMap(({ item }) =>
++        item.type === "assistant_message" ? [item.text] : [],
++      ),
++    ),
++  ).pipe(Atom.withEquality(sameNames), Atom.withLabel("group-chat-names")),
++);
++
++const membersAtom = Atom.family((key: string) => {
++  const ref = roomRef(key);
++  return Atom.make((get): ReadonlyArray<GroupChatMember> => {
++    const threads = get(environmentThreadShells.visibleThreadShellsAtom).filter(
++      (thread) => thread.environmentId === ref.environmentId,
++    );
++    const room = threads.find((thread) => thread.id === ref.threadId);
++    if (!room || !isGroupChat(room)) return NO_MEMBERS;
++    return groupChatMembers(room, threads, get(namesAtom(key)));
++  }).pipe(Atom.withEquality(sameMembers), Atom.withLabel(`web-group-chat-members:${key}`));
++});
++
++const NO_MEMBERS_ATOM = Atom.make(NO_MEMBERS);
++
++/** Empty for a chat that is not a room. */
++export function useGroupChatMembers(ref: ScopedThreadRef | null): ReadonlyArray<GroupChatMember> {
++  return useAtomValue(ref === null ? NO_MEMBERS_ATOM : membersAtom(roomKey(ref)));
++}
++
++const NO_NAME_ATOM = Atom.make(null);
++
++const senderNameAtom = Atom.family((key: string) => {
++  const [room, sender] = key.split("\0") as [string, string];
++  return Atom.make((get) => get(namesAtom(room)).get(sender)?.name ?? null);
++});
++
++/** The name someone has or had in the room. */
++export function useGroupChatSenderName(
++  room: ScopedThreadRef | null,
++  sender: ScopedThreadRef | null,
++): string | null {
++  return useAtomValue(
++    room && sender?.environmentId === room.environmentId
++      ? senderNameAtom(`${roomKey(room)}\0${sender.threadId}`)
++      : NO_NAME_ATOM,
++  );
++}
++
++/** A steady color for each name, so many agents from one provider can be told apart. */
++export function groupChatNameColor(ref: ScopedThreadRef): string {
++  let hash = 0;
++  for (const letter of scopedThreadKey(ref)) hash = (hash * 31 + letter.charCodeAt(0)) | 0;
++  const hue = Math.abs(hash) % 360;
++  return `light-dark(oklch(0.48 0.13 ${hue}), oklch(0.8 0.1 ${hue}))`;
++}
+diff --git a/apps/web/src/groupChatProvider.ts b/apps/web/src/groupChatProvider.ts
+new file mode 100644
+index 00000000000..3369cd8bf50
+--- /dev/null
++++ b/apps/web/src/groupChatProvider.ts
+@@ -0,0 +1,7 @@
++import { ProviderInstanceId } from "@t3tools/contracts";
++
++/** The provider that passes messages between chats. Its chats are drawn as a room. */
++export const GROUP_CHAT_INSTANCE_ID = ProviderInstanceId.make("groupchat");
++
++/** The name that provider has in T3's settings. Icons know a provider only by its name. */
++export const GROUP_CHAT_NAME = "Group chat";
+diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
+index 6045aa2f79a..431736e88b1 100644
+--- a/apps/web/src/hooks/useHandleNewThread.ts
++++ b/apps/web/src/hooks/useHandleNewThread.ts
+@@ -59,6 +59,7 @@ import { useAtomValue } from "@effect/atom-react";
+ import { defaultProjectFallbackReadyAtom } from "../state/projects";
+ import { useThreadRouteTarget } from "./useThreadRouteTarget";
+ import { readUnloadedThreadCount } from "../state/olderSettledShelf";
++import { GROUP_CHAT_INSTANCE_ID } from "../groupChatProvider";
+ import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
+ import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+ import { requestSplitNewThreadDestination } from "../splitWorkspace";
+@@ -180,7 +181,10 @@ export function createNewThreadHandler(router: AnyRouter, chooseSplitPlacement =
+     const composerModelSelection = composerActiveProvider
+       ? (carrySourceComposer?.modelSelectionByProvider[composerActiveProvider] ?? null)
+       : null;
+-    const carryModelSelection = composerModelSelection ?? carrySourceShell?.modelSelection ?? null;
++    const sourceModelSelection = composerModelSelection ?? carrySourceShell?.modelSelection ?? null;
++    // A new chat from inside a room is with an agent, not another room.
++    const carryModelSelection =
++      sourceModelSelection?.instanceId === GROUP_CHAT_INSTANCE_ID ? null : sourceModelSelection;
+     const carryInteractionMode =
+       carrySourceComposer?.interactionMode ??
+       carrySourceShell?.interactionMode ??
+diff --git a/apps/web/src/splitGroupSync.test.ts b/apps/web/src/splitGroupSync.test.ts
+index eda56e8812d..c644828ec99 100644
+--- a/apps/web/src/splitGroupSync.test.ts
++++ b/apps/web/src/splitGroupSync.test.ts
+@@ -50,12 +50,19 @@ const shape = (groups: readonly SplitLayout[]) =>
+ function world(threads: SyncedThread[], groups: readonly SplitLayout[] = []) {
+   const state = { threads, groups, marks: {} as SplitSyncMarks, sent: 0 };
+   const waiting = new Map<string, SplitGroupSent>();
++  const ungrouped = new Set<string>();
+   return {
+     state,
++    ungrouped,
+     waiting,
+     sync(options?: { readonly slow?: boolean }) {
+       for (let round = 0; round < 5; round += 1) {
+-        const next = syncSplitGroups({ ...state, waiting, now: Date.parse("2026-02-01") });
++        const next = syncSplitGroups({
++          ...state,
++          waiting,
++          ungrouped,
++          now: Date.parse("2026-02-01"),
++        });
+         state.groups = next.groups;
+         state.marks = next.marks;
+         state.sent += next.pushes.length;
+@@ -224,6 +231,22 @@ describe("split groups on the servers", () => {
+     expect(shape(app.state.groups)[0]!.sets).toEqual([["a", "b", "helper"]]);
+   });
+ 
++  it("opens a panel for a new thread that another window put in the set", () => {
++    const app = world([thread("a"), thread("b")], [sideBySide("a", "b")]);
++    app.sync();
++    app.ungrouped.add(key("new"));
++    app.state.threads = [
++      ...app.state.threads,
++      {
++        ...thread("new"),
++        createdAt: "2026-01-31T23:59:30.000Z",
++        group: app.state.threads[0]!.group,
++      },
++    ];
++    app.sync();
++    expect(shape(app.state.groups)[0]!.sets).toEqual([["a", "b", "new"]]);
++  });
++
+   it("keeps the number of a set when its threads change", () => {
+     const groups = [sideBySide("a", "b", "c")];
+     const id = groups[0]!.groupId!;
+diff --git a/apps/web/src/splitGroupSync.ts b/apps/web/src/splitGroupSync.ts
+index 2ce9f137b32..1d76bf32e65 100644
+--- a/apps/web/src/splitGroupSync.ts
++++ b/apps/web/src/splitGroupSync.ts
+@@ -63,6 +63,8 @@ export interface SplitGroupSent {
+ }
+ 
+ const LAUNCH_MS = 2 * 60_000;
++/** A launched thread is on its own for a moment before T3 puts it in the group. */
++export const LAUNCH_JOIN_MS = 5_000;
+ 
+ /**
+  * T3 gives a launched or forked thread its source's whole group. In a set arranged in the app, whose
+@@ -221,6 +223,8 @@ export function syncSplitGroups(input: {
+   readonly threads: readonly SyncedThread[];
+   readonly marks: SplitSyncMarks;
+   readonly waiting: ReadonlyMap<string, SplitGroupSent>;
++  /** Threads that were in no group a while after their start: somebody gave them any later one. */
++  readonly ungrouped: ReadonlySet<string>;
+   readonly now: number;
+ }): {
+   readonly groups: readonly SplitLayout[];
+@@ -229,7 +233,7 @@ export function syncSplitGroups(input: {
+ } {
+   const launched = new Map<string, SyncedThread>();
+   const current = input.threads.map((thread) => {
+-    if (input.marks[thread.key]) return thread;
++    if (input.marks[thread.key] || input.ungrouped.has(thread.key)) return thread;
+     const alone = withoutLaunchedSet(thread, input.now);
+     if (alone !== thread) launched.set(thread.key, thread);
+     return alone;
+diff --git a/scripts/scenarios/split-group-sync.e2e.ts b/scripts/scenarios/split-group-sync.e2e.ts
+index b33c060bac7..332bcf1f13e 100644
+--- a/scripts/scenarios/split-group-sync.e2e.ts
++++ b/scripts/scenarios/split-group-sync.e2e.ts
+@@ -53,8 +53,8 @@ test(
+ 
+       const icon = { kind: "lucide", name: "rocket", color: "violet" } as const;
+       await group(lead, { id: "team", name: "Launch team", icon });
+-      await group(ada, { id: "team--p1", name: "Launch team · panes 1", icon });
+-      await group(ben, { id: "team--p1", name: "Launch team · panes 1", icon });
++      await group(ada, { id: "team--p1", name: "Launch team", icon });
++      await group(ben, { id: "team--p1", name: "Launch team", icon });
+       const rows = () =>
+         browser.evaluate(() =>
+           [...document.querySelectorAll<HTMLElement>("[data-split-link]")].map((item) => ({
+@@ -92,7 +92,7 @@ test(
+         })
+         .toContain(ada);
+       await expect(panels).toHaveCount(2);
+-      await group(cleo, { id: "team--p1", name: "Launch team · panes 1", icon });
++      await group(cleo, { id: "team--p1", name: "Launch team", icon });
+       await expect(panels).toHaveCount(3);
+       await app.screenshot("split-group-sync");
+       await group(ben, null);

@@ -2,7 +2,7 @@
 
 An unofficial interface for [T3 Code](https://github.com/pingdotgg/t3code): several chats side by side, grouped and
 color coded, with live speed, step times and computer load. The app itself is not modified. T3 Code loads this through
-its own **View → Use Custom Frontend…** option, and going back takes one click.
+its own **View → Use Custom Frontend…** option, and going back takes one click. Group chats are an optional extra for the T3 server.
 
 ![Three chats side by side with matching colors in the sidebar](images/overview.png)
 
@@ -12,8 +12,10 @@ its own **View → Use Custom Frontend…** option, and going back takes one cli
 
 - **Split panels.** Up to four chats side by side. Drag the dots to move a panel, or the bar beside them to move the app window.
 - **Colors.** Each panel has its own color on its outline, send button and sidebar row.
-- **Groups.** Chats opened together become one foldable group in the sidebar. Drag chats in, right-click → Ungroup to take one out. A group can hold several sets of side-by-side panels, up to 4 chats each. Drag inside the group to reorder; a set moves as one.
-- **Speed.** Tokens per second beside each send button, live and for the last turn.
+- **Groups.** Chats opened together become one foldable group in the sidebar. Drag chats in, right-click → Ungroup to take one out. A group can hold several sets of side-by-side panels, up to 4 chats each. Drag inside the group to reorder; a set moves as one. A closed group is one slim line with a small picture of its panels.
+- **Group chats.** One chat where several agents and you talk to each other. See [below](#group-chats).
+- **Collapsed chats.** Shrink one chat or all of them to a single line that keeps the status, model and running agents.
+- **Speed.** Tokens per second beside each send button while the model works. It hides while a tool runs.
 - **Step times.** Every tool shows how long it has been running, or how long it took. Thinking shows output tokens.
 - **Computers.** CPU and memory graphs for every connected computer, at the bottom of the sidebar. Click one for disks.
 
@@ -46,6 +48,24 @@ On Windows, download the archive from [Releases](https://github.com/cebeuq/t3cod
 
 **Go back:** View → Restore Bundled Frontend.
 
+## Group chats
+
+![Four agents working together in a group chat](images/group-chat.png)
+
+Agents in a group chat get a name and call each other with `@name`. You can read along and write to everyone or to one of them.
+Only you and the agent that started it decide who is in. The chat itself is a small Python program, not an AI: it only passes
+messages on. The agents it wakes use your plan as usual, and there is no limit on how much they write to each other.
+
+It runs on the computer where your agents run, and needs Python 3 there and an agent that can read skills from `~/.agents/skills`:
+
+```sh
+python3 groupchat/switch.py on
+```
+
+That adds a "Group chat" provider to T3's `settings.json` and a skill that tells agents how to use it. Keep the folder where it is.
+Then tell an agent to "use a group chat", or start a chat with the Group chat provider and `@` the chats you want in it.
+`python3 groupchat/switch.py off` puts the settings back. More in [groupchat/README.md](groupchat/README.md).
+
 ## After a T3 Code update
 
 Run `git pull && ./install.sh` again. The app reloads by itself. If there is no build for your version yet,
@@ -67,9 +87,9 @@ Set `T3CODE_PANES_DIR` to install somewhere else.
 
 ## How the numbers work
 
-- **Tokens per second** uses Claude's own counts. Other providers send none while they work, so a `~` marks an estimate from text.
+- **Tokens per second** uses Claude's own counts. Others are estimated from text, marked `~`. Between steps it keeps the last speed.
 - **Thinking tokens** are always an estimate, because no provider counts a single thought. When a turn ends they are scaled to
-  the provider's total. For Claude, about 3 in 4 thoughts land within 25% of the real count. Codex hides most of its
+  the provider's total. For Claude they are typically within 13% of the real count. Codex hides most of its
   thinking, so its numbers are rough.
 - **Computers** covers only computers running T3 Code. It has no GPU use or temperature, because T3 Code does not report them.
   The graphs show the last 5 minutes.
