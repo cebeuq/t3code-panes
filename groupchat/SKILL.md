@@ -82,6 +82,7 @@ Chats that share a group id ending in `--p1`, `--p2` and so on open side by side
 | `login-team` | in the box |
 | `login-team--p1` | in the box, side by side with the other `--p1` chats (2 to 4) |
 | `login-team--p2` | in the box, a second set side by side |
+| `login-api--in-login-team` | a box of its own inside the `login-team` box. `--p1` still goes last |
 
 **Always make two calls for each chat**, since T3 has already put new ones in a group of its own and refuses the second call alone:
 
@@ -91,7 +92,7 @@ Chats that share a group id ending in `--p1`, `--p2` and so on open side by side
 Leave out `threadId` for yourself. If the user asked for side by side, each agent needs an id with `--p1`. Read the answers: a refused
 call has moved nothing. Change only your own team's chats.
 
-Use letters, digits, `-` and `_`, at most 55 characters, and the same `name` and `icon` for every chat. Leave `--p1` out of the name.
+Use letters, digits, `-` and `_`, at most 60 characters in all, and the same `name` and `icon` for every chat. Leave `--p1` and `--in-` out of the name.
 Put the whole team in: the agents, the group chat and yourself, unless the user wants it otherwise.
 
 ## Rules

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cebeuq <144513033+cebeuq@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 16:15:17 -0600
-Subject: [PATCH 23/33] Open no panel for a thread launched from a set arranged
+Subject: [PATCH 23/35] Open no panel for a thread launched from a set arranged
  in the app
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

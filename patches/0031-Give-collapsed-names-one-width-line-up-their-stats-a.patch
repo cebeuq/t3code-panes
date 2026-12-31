@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cebeuq <144513033+cebeuq@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 00:38:26 -0500
-Subject: [PATCH 31/33] Give collapsed names one width, line up their stats,
+Subject: [PATCH 31/35] Give collapsed names one width, line up their stats,
  and slide names to the last letter
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

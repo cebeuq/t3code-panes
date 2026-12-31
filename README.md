@@ -13,9 +13,10 @@ its own **View → Use Custom Frontend…** option, and going back takes one cli
 - **Split panels.** Up to four chats side by side. Drag the dots to move a panel, or the bar beside them to move the app window.
 - **Colors.** Each panel has its own color on its outline, send button and sidebar row.
 - **Groups.** Chats opened together become one foldable group in the sidebar. Drag chats in, right-click → Ungroup to take one out. A group can hold several sets of side-by-side panels, up to 4 chats each. Drag inside the group to reorder; a set moves as one. A closed group is one slim line with a small picture of its panels.
+- **Groups inside groups.** Drag a group by its name to move it up or down, or onto the middle of another group to put it inside. Right-click a chat → **New group inside this one…** makes an empty level to fill. Any depth.
 - **Group chats.** One chat where several agents and you talk to each other. See [below](#group-chats).
 - **Collapsed chats.** Shrink one chat or all of them to a single line that keeps the status, model and running agents.
-- **Speed.** Tokens per second beside each send button while the model works. It hides while a tool runs.
+- **Speed.** Tokens per second beside each send button: bright while the model writes, faded for the last known speed.
 - **Step times.** Every tool shows how long it has been running, or how long it took. Thinking shows output tokens.
 - **Computers.** CPU and memory graphs for every connected computer, at the bottom of the sidebar. Click one for disks.
 
@@ -87,7 +88,7 @@ Set `T3CODE_PANES_DIR` to install somewhere else.
 
 ## How the numbers work
 
-- **Tokens per second** uses Claude's own counts. Others are estimated from text, marked `~`. Between steps it keeps the last speed.
+- **Tokens per second** uses Claude's own counts. Others are estimated from text, marked `~`. While a tool runs it shows the last speed, and after a reply the average of the whole turn.
 - **Thinking tokens** are always an estimate, because no provider counts a single thought. When a turn ends they are scaled to
   the provider's total. For Claude they are typically within 13% of the real count. Codex hides most of its
   thinking, so its numbers are rough.

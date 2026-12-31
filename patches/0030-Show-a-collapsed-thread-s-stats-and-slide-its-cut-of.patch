@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cebeuq <144513033+cebeuq@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 00:28:29 -0500
-Subject: [PATCH 30/33] Show a collapsed thread's stats, and slide its cut-off
+Subject: [PATCH 30/35] Show a collapsed thread's stats, and slide its cut-off
  name on hover
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

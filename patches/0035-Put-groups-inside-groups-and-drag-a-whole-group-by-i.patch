@@ -1,0 +1,3335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cebeuq <144513033+cebeuq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:35:03 -0500
+Subject: [PATCH 35/35] Put groups inside groups, and drag a whole group by its
+ name
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ apps/web/src/components/Sidebar.drag.ts       |  43 ++-
+ apps/web/src/components/Sidebar.logic.ts      |   4 +-
+ apps/web/src/components/Sidebar.tsx           | 259 ++++++++++++---
+ apps/web/src/components/SplitGroupSync.tsx    |  34 +-
+ apps/web/src/components/ThreadGroupDialog.tsx |  24 +-
+ .../src/components/chat/threadContextDrag.ts  |   7 +-
+ .../components/sidebar/SidebarSplitBlock.tsx  | 118 ++++---
+ .../components/sidebar/SidebarSplitHeader.tsx |  71 +++-
+ .../components/sidebar/SidebarThreadRow.tsx   | 142 ++++----
+ apps/web/src/components/sidebar/splitDrag.ts  | 301 +++++++++++++++++
+ .../src/components/sidebar/splitLinks.test.ts |  71 +++-
+ apps/web/src/components/sidebar/splitLinks.ts | 312 +++++++++++++-----
+ .../src/components/threadActionMenu.logic.ts  |   6 +
+ apps/web/src/index.css                        |  15 +
+ apps/web/src/splitGroupSync.test.ts           |  84 ++++-
+ apps/web/src/splitGroupSync.ts                | 187 +++++++++--
+ apps/web/src/splitNesting.test.ts             |  44 +++
+ apps/web/src/splitNesting.ts                  | 105 ++++++
+ apps/web/src/splitWorkspace.ts                | 187 +++++++++--
+ scripts/scenarios/split-groups.e2e.ts         |   4 +-
+ scripts/scenarios/split-nested-groups.e2e.ts  | 257 +++++++++++++++
+ 21 files changed, 1953 insertions(+), 322 deletions(-)
+ create mode 100644 apps/web/src/components/sidebar/splitDrag.ts
+ create mode 100644 apps/web/src/splitNesting.test.ts
+ create mode 100644 apps/web/src/splitNesting.ts
+ create mode 100644 scripts/scenarios/split-nested-groups.e2e.ts
+
+diff --git a/apps/web/src/components/Sidebar.drag.ts b/apps/web/src/components/Sidebar.drag.ts
+index 08408fba5ae..06d95df8b82 100644
+--- a/apps/web/src/components/Sidebar.drag.ts
++++ b/apps/web/src/components/Sidebar.drag.ts
+@@ -8,7 +8,8 @@ import {
+   type SidebarListMarker,
+   type SidebarSection,
+ } from "./Sidebar.logic";
+-import { moveSplitBlock } from "./sidebar/splitLinks";
++import { splitGroupUnit } from "../splitNesting";
++import { moveSplitBlock, SPLIT_HEADER_REM, SPLIT_INNER_GAP_REM } from "./sidebar/splitLinks";
+ 
+ const stationary = { x: 0, y: 0, scaleX: 1, scaleY: 1 };
+ const hidden = { ...stationary, scaleY: 0 };
+@@ -74,7 +75,12 @@ function groupDragOver(
+ 
+ type SplitRow = Extract<Row, { kind: "thread" }>;
+ const splitBox = (items: readonly SidebarListItem[], split: string) =>
+-  items.filter((item): item is SplitRow => item.kind === "thread" && item.split === split);
++  items.filter(
++    (item): item is SplitRow => item.kind === "thread" && item.path?.includes(split) === true,
++  );
++/** What moves as one in the box of `split`: threads side by side, or a whole inner group. */
++const splitUnit = (row: SplitRow, split: string) =>
++  row.split === split ? row.block : splitGroupUnit(row.path![row.path!.indexOf(split) + 1]!);
+ 
+ /**
+  * The row a drag inside its split group's box is over, or null once the pointer is well outside.
+@@ -100,7 +106,9 @@ function splitDragOver(
+   )
+     return null;
+   const blocks: { block: string | undefined; key: string; top: number; bottom: number }[] = [];
+-  for (const { block, key, rect } of box) {
++  for (const { rect, ...row } of box) {
++    const { key } = row;
++    const block = splitUnit(row, source.split);
+     const current = blocks.at(-1);
+     if (current && current.block === block) current.bottom = rect.bottom;
+     else blocks.push({ block, key, top: rect.top, bottom: rect.bottom });
+@@ -234,14 +242,27 @@ function splitBoxOfDrag(items: readonly SidebarListItem[], activeIndex: number,
+   const over = items[overIndex];
+   if (active?.kind !== "thread" || over?.kind !== "thread" || active.split === undefined)
+     return null;
+-  const box = splitBox(items, active.split);
+-  const sorted = moveSplitBlock<SplitRow>(box, (row) => row.block, active, over);
+-  return sorted && { first: items.indexOf(box[0]!), sorted: sorted.map((r) => items.indexOf(r)) };
++  const { split } = active;
++  const box = splitBox(items, split);
++  const sorted = moveSplitBlock<SplitRow>(box, (row) => splitUnit(row, split), active, over);
++  const first = box[0];
++  if (!sorted || !first?.path) return null;
++  // The first row also holds the headers of the boxes that start with this one. They stay.
++  const header = first.path
++    .slice(0, first.path.indexOf(split) + 1)
++    .filter((groupId) => splitBox(items, groupId)[0] === first)
++    .reduce(
++      (sum, groupId) =>
++        sum + SPLIT_HEADER_REM + (groupId === first.path![0] ? 0 : SPLIT_INNER_GAP_REM),
++      0,
++    );
++  return {
++    first: items.indexOf(first),
++    header: header * 16,
++    sorted: sorted.map((row) => items.indexOf(row)),
++  };
+ }
+ 
+-/** A split group's header line in px at the 16px default. */
+-const SPLIT_HEADER_HEIGHT = 28;
+-
+ export function createSidebarSortingStrategy(input: {
+   items: readonly SidebarListItem[];
+   enabled?: boolean;
+@@ -262,12 +283,12 @@ export function createSidebarSortingStrategy(input: {
+   // Only the box's own rows move, below its header, whichever row holds that.
+   function projectSplitBox(
+     layout: Layout,
+-    { first, sorted }: NonNullable<ReturnType<typeof splitBoxOfDrag>>,
++    { first, header: headers, sorted }: NonNullable<ReturnType<typeof splitBoxOfDrag>>,
+   ) {
+     const { rects, activeIndex } = layout;
+     const result = [...project({ ...layout, overIndex: activeIndex })];
+     const shelf = rects[items.findIndex(isShelfHeader)];
+-    const header = SPLIT_HEADER_HEIGHT * (shelf?.height ? shelf.height / 32 : 1);
++    const header = headers * (shelf?.height ? shelf.height / 32 : 1);
+     const inset = (index: number) => (index === first ? header : 0);
+     let top = (rects[first]?.top ?? 0) + header;
+     for (const index of sorted) {
+diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
+index 86df406bc6c..65e5bcbf769 100644
+--- a/apps/web/src/components/Sidebar.logic.ts
++++ b/apps/web/src/components/Sidebar.logic.ts
+@@ -232,8 +232,10 @@ export type SidebarListItem =
+       readonly section: SidebarSection;
+       /** The thread group this row lists under. */
+       readonly group?: string;
+-      /** The open split group whose box this row is in. The box's first row holds its header. */
++      /** The split group this row is in. The box's first row holds its header. */
+       readonly split?: string;
++      /** The split groups around the row, from the outermost to `split`. */
++      readonly path?: readonly string[];
+       /** The rows of a split group with the same block move as one. */
+       readonly block?: string;
+       /** A member of a collapsed group. It keeps its place in the order and draws no row. */
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 82ce25fec4f..91f78d68149 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -156,20 +156,25 @@ import {
+   SPLIT_WORKSPACE_QUERY,
+   joinSavedSplitGroup,
+   moveSavedSplitSet,
++  moveSplitGroup,
+   saveSplitOrder,
+   startSplitDraftDrag,
+-  type SplitLink,
+   useSplitWorkspacePreference,
+   useSplitLinksSnapshot,
+   useSplitPaneKeys,
+   useCollapsedSplitGroups,
+ } from "../splitWorkspace";
++import { splitGroupUnit } from "../splitNesting";
++import { markSplitBox, splitBoxAt, startSplitGroupDrag } from "./sidebar/splitDrag";
++import type { SplitGroupPlace } from "./sidebar/splitDrag";
++import type { SplitGroupDragStart } from "./sidebar/SidebarSplitHeader";
++import { readSplitGroupLabel } from "./SplitGroupSync";
+ import {
+-  markSplitRows,
++  isSplitBoxed,
+   sortSplitBox,
+   readSplitLinks,
+   sectionSplitLinks,
+-  splitRowAt,
++  type SplitLink,
+   splitPanels,
+   splitPictures,
+   splitRowLinks,
+@@ -1581,22 +1586,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+   });
+ 
++  const [collapsedSplitIds, toggleSplitGroupNow] = useCollapsedSplitGroups();
+   const splitRowLinkByKey = splitRowLinks(
+     [pinnedThreads.map(splitLinkKey), activeThreads.map(splitLinkKey)],
+     splitLinks,
++    projectFolders === null ? collapsedSplitIds : [],
+   );
+   const splitPanelByKey = splitPanels(splitLinks);
+-  const [collapsedSplitIds, toggleSplitGroupNow] = useCollapsedSplitGroups();
+   const toggleSplitGroup = useStableCallback(toggleSplitGroupNow);
+   // Project folders order their own rows, so a split has no header there.
+   const splitHeaderOf = (threadKey: string) => {
+     const link = splitRowLinkByKey.get(threadKey);
+-    return link && link.box.length > 1 && projectFolders === null ? link : undefined;
++    return link && isSplitBoxed(link) && projectFolders === null ? link : undefined;
+   };
+-  const isInCollapsedSplit = (threadKey: string) => {
+-    const link = splitHeaderOf(threadKey);
+-    return link !== undefined && collapsedSplitIds.includes(link.groupId);
++  // A string keeps a row's props equal while its boxes stay the same.
++  const splitLevelsOf = (threadKey: string) => {
++    const levels = splitRowLinkByKey.get(threadKey)?.levels;
++    return levels?.length ? JSON.stringify(levels) : undefined;
+   };
++  const isInCollapsedSplit = (threadKey: string) =>
++    splitHeaderOf(threadKey)?.collapsedIn !== undefined;
+   const setThreadGroups = useSetThreadGroups();
+   const { outlines, groupOutlines, groupOutlinesByGroup, toggleGroup, orderedThreadKeys } =
+     useSidebarOutlines({
+@@ -2153,7 +2162,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   // The split group a drag over `overId` sorts: both rows are in its open box.
+   const splitSortedBy = useStableCallback((activeKey: string, overId: string) => {
+     const link = isInCollapsedSplit(activeKey) ? undefined : splitHeaderOf(activeKey);
+-    return link?.box.includes(overId) ? link.groupId : undefined;
++    return link && link.box.length > 1 && link.box.includes(overId) ? link.groupId : undefined;
+   });
+   const planSplitSort = useStableCallback((activeKey: string, overId: string) => {
+     const groupId = splitSortedBy(activeKey, overId);
+@@ -2285,18 +2294,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     const list = threadListRef.current;
+     if (key === null || !list || !threadByKeyRef.current.has(key)) return null;
+     if (pointerOutsideThreadList(point)) return null;
+-    const row = splitRowAt(list, point);
+-    const groupId = row === null ? undefined : splitGroupOf(row);
+-    if (row === null || groupId === undefined || groupId === splitGroupOf(key)) return null;
+-    return { key, row, groupId };
++    const box = splitBoxAt(list, point);
++    if (box === null || box.groupId === splitGroupOf(key)) return null;
++    return { key, row: box.row, groupId: box.groupId };
+   };
+   const showSplitJoinTarget = (groupId: string | null) => {
+     if (splitJoinGroupRef.current === groupId) return;
+     splitJoinGroupRef.current = groupId;
+-    markSplitRows(
+-      threadListRef.current,
+-      (row) => groupId !== null && splitGroupOf(row) === groupId,
+-    );
++    markSplitBox(threadListRef.current, groupId);
+   };
+   // The path out of the list often crosses dnd-kit's edge zone, which autoscrolls the sidebar.
+   const restoreDragScroll = () => {
+@@ -2666,12 +2671,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           // The first row of a collapsed split draws the whole block.
+           const header = splitHeaderOf(key);
+           if (!header) return [{ kind: "thread", key, section }];
+-          if (!isInCollapsedSplit(key))
+-            return [
+-              { kind: "thread", key, section, split: header.groupId, block: header.block[0]! },
+-            ];
+-          const hidden = header.position !== "first";
+-          return [{ kind: "thread", key, section, ...(hidden ? { hidden: true as const } : {}) }];
++          const { collapsedIn, path } = header;
++          return [
++            {
++              kind: "thread",
++              key,
++              section,
++              ...(collapsedIn === undefined
++                ? { split: header.groupId, path, block: header.block[0]! }
++                : { split: collapsedIn, path: path.slice(0, path.indexOf(collapsedIn) + 1) }),
++              ...(header.hidden ? { hidden: true as const } : {}),
++            },
++          ];
+         }
+         const group = outline.group.id;
+         return [
+@@ -2738,7 +2749,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           ":" +
+           item.key +
+           (item.kind === "thread"
+-            ? (item.group ? ":" + item.group : "") + (item.hidden ? ":hidden" : "")
++            ? (item.group ? ":" + item.group : "") +
++              (item.path ? ":" + item.path.join("/") + ":" + (item.block ?? "") : "") +
++              (item.hidden ? ":hidden" : "")
+             : item.kind === "group" && item.collapsed
+               ? ":collapsed"
+               : ""),
+@@ -2837,6 +2850,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   // them would pin them.
+   const holdsNoPinnedPlace = (key: string) =>
+     splitRowLinkByKey.has(key) && threadByKey.get(key)?.pinnedAt == null;
++  type PlannedDrop = NonNullable<ReturnType<typeof planDrop>>;
+   // What dropping the dragged row on `overId` does. Null when the drop changes nothing.
+   const planDrop = (activeKey: string, overId: string) => {
+     const resolved = resolveSidebarDropTarget(sidebarListItems, activeKey, overId);
+@@ -2959,7 +2973,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       return;
+     }
+     const planned = overId === undefined ? null : planDrop(String(event.active.id), String(overId));
+-    if (planned === null) return;
++    if (planned !== null) commitDrop(planned);
++  };
++  const commitDrop = (planned: PlannedDrop) => {
+     const { plan, target, thread: activeThread, group } = planned;
+     const activeKey = threadShellKey(activeThread);
+     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+@@ -3112,6 +3128,152 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       }
+     })();
+   };
++  const isRootRow = (key: string, section: SidebarSection) =>
++    !outlines.has(key) && sectionByThreadKey.get(key) === section && threadByKey.has(key);
++  // Where a whole split group lists at the top level: with its first thread, by order key.
++  const placeSplitGroup = (
++    groupId: string,
++    section: "pinned" | "active",
++    before: string | null,
++  ) => {
++    const isInside = (key: string) => splitRowLinkByKey.get(key)?.path.includes(groupId) === true;
++    const listed = (section === "pinned" ? pinnedKeys : activeKeys).filter(
++      (key) => !outlines.has(key),
++    );
++    const { pinnedKeysById, activeKeysById, reorderableKeys } = deriveSidebarReorderKeys({
++      enabled: true,
++      threads: listedThreads,
++      activeThreads,
++      visibleThreads,
++      workingShelfEnabled,
++      inboxReturnAt,
++      draggableThreadKeys,
++      threadByKey,
++      operableEnvironments,
++    });
++    const keysById = section === "pinned" ? pinnedKeysById : activeKeysById;
++    const holdsPlace = (key: string) => section === "active" || !holdsNoPinnedPlace(key);
++    const members = [...splitRowLinkByKey.keys()].filter((key) => isInside(key) && holdsPlace(key));
++    const rest = listed.filter((key) => !isInside(key));
++    const unitOf = (key: string) => {
++      const outer = splitRowLinkByKey.get(key)?.path[0];
++      return outer === undefined ? key : splitGroupUnit(outer);
++    };
++    const units = [...new Set(rest.map(unitOf))];
++    const at = before === null ? units.length : units.indexOf(before);
++    const thread = threadByKey.get(members[0] ?? "");
++    if (at < 0 || !thread) return;
++    // A group stands where its thread with the lowest key does.
++    const leadOf = (unit: string | undefined) =>
++      rest
++        .filter((key) => unitOf(key) === unit && holdsPlace(key))
++        .toSorted((a, b) => ((keysById.get(a) ?? "") < (keysById.get(b) ?? "") ? -1 : 1))[0] ??
++      null;
++    const assignments = planSidebarGroupMove({
++      members,
++      target: {
++        section,
++        bounds: { before: leadOf(units[at - 1]), after: leadOf(units[at]) },
++      },
++      keysById,
++      reorderableKeys,
++    });
++    if (!assignments) {
++      toastManager.add({
++        type: "error",
++        title: gt`The group could not be moved`,
++        description: gt`Check the connection and try again.`,
++      });
++      return;
++    }
++    const sorted =
++      units[at] === undefined ? rest.length : rest.findIndex((key) => unitOf(key) === units[at]);
++    const order = rest.toSpliced(sorted, 0, ...members);
++    const target = {
++      section,
++      pinnedOrder: section === "pinned" ? order : pinnedKeys,
++      activeOrder: section === "active" ? order : activeKeys,
++      rows: order,
++      group: null,
++    };
++    commitDrop({
++      target,
++      thread,
++      source: section,
++      group: undefined,
++      plan:
++        section === "pinned"
++          ? { kind: "reorder-pinned", order, assignments }
++          : {
++              kind: "move-active",
++              order,
++              assignments,
++              unpin: false,
++              unsettle: false,
++              unsnooze: false,
++            },
++    });
++  };
++  const dropSplitGroup = useStableCallback((groupId: string, place: SplitGroupPlace) => {
++    const { container, before } = place;
++    const link = splitLinks.find((each) => each.groupId === groupId);
++    if (!link) return;
++    const rows = link.rows ?? [];
++    const pinnedRows = rows.filter((key) => threadByKey.get(key)?.pinnedAt != null);
++    if (container === null) {
++      if (link.parent !== undefined) moveSplitGroup(groupId, null);
++      placeSplitGroup(groupId, pinnedRows.length > 0 ? "pinned" : "active", before);
++      return;
++    }
++    const outer = splitLinks.find((each) => each.groupId === container);
++    if (!outer) return;
++    const unit = splitGroupUnit(groupId);
++    const units = (outer.units ?? []).filter((each) => each !== unit);
++    const at = before === null ? units.length : units.indexOf(before);
++    const name = readSplitGroupLabel(container)?.name;
++    // A pinned thread would take the outer group to Pinned.
++    if (outer.rows?.some((key) => sectionByThreadKey.get(key) === "active"))
++      for (const key of pinnedRows) {
++        const thread = threadByKey.get(key)!;
++        attemptUnpinDropped(scopeThreadRef(thread.environmentId, thread.id));
++      }
++    moveSplitGroup(groupId, {
++      groupId: container,
++      order: units.toSpliced(at < 0 ? units.length : at, 0, unit),
++      ...(name === undefined ? {} : { name }),
++    });
++  });
++  // The split group all of these threads are in, when a new one can be made inside it.
++  const sharedSplitGroup = useStableCallback((of: readonly EnvironmentThreadShell[]) => {
++    const [groupId, ...others] = new Set(
++      of.map((thread) => splitRowLinkByKey.get(threadShellKey(thread))?.groupId),
++    );
++    return others.length === 0 && joinableGroups(of) !== null ? groupId : undefined;
++  });
++  const openInnerGroupDialog = useStableCallback((of: readonly EnvironmentThreadShell[]) => {
++    const groupId = sharedSplitGroup(of);
++    if (groupId === undefined) return;
++    const name = readSplitGroupLabel(groupId)?.name ?? gt`Group`;
++    openThreadGroupDialog({ kind: "add", threads: of, inside: { groupId, name } });
++  });
++  const isRootRowNow = useStableCallback(isRootRow);
++  const dragSplitGroup = useStableCallback(
++    (...[groupId, event]: Parameters<SplitGroupDragStart>) => {
++      const list = threadListRef.current;
++      const link = splitLinks.find((each) => each.groupId === groupId);
++      if (!list || !link || projectFolders !== null) return;
++      const rows = (link.rows ?? []).flatMap((key) => threadByKey.get(key) ?? []);
++      const section = rows.some((thread) => thread.pinnedAt != null) ? "pinned" : "active";
++      startSplitGroupDrag(event.nativeEvent, {
++        list,
++        groupId,
++        title: readSplitGroupLabel(groupId)?.name ?? gt`Group`,
++        count: rows.length,
++        isRootRow: (key) => isRootRowNow(key, section),
++        onDrop: (place) => dropSplitGroup(groupId, place),
++      });
++    },
++  );
+   const performSnooze = async (
+     threadRef: ScopedThreadRef,
+     preset: Pick<SnoozePreset, "snoozedUntil">,
+@@ -3285,6 +3447,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+               collapsesSelection
+                 ? { id: "collapse", label: gt`Collapse (${{ count }})` }
+                 : { id: "expand", label: gt`Expand (${{ count }})` },
++              ...(sharedSplitGroup(selectedThreads) === undefined
++                ? []
++                : [{ id: "split-nest", label: gt`New group inside this one…` }]),
+             ],
+             [
+               ...(unpinMenuItem
+@@ -3391,6 +3556,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       const joined = joinableGroups(selectedThreads)?.find(
+         (g) => clicked.value === `group:${g.id}`,
+       );
++      if (clicked.value === "split-nest") {
++        clearSelection();
++        openInnerGroupDialog(selectedThreads);
++        return;
++      }
+       if (joined || clicked.value === "group" || clicked.value === "ungroup") {
+         clearSelection();
+         if (joined)
+@@ -3650,6 +3820,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                 canSplitDetach: splitLinks.some((link) =>
+                   link.members.some((member) => member.key === threadKey),
+                 ),
++                canSplitNest: sharedSplitGroup([thread]) !== undefined,
+                 collapsed:
+                   fromSearch || isSettled || isSnoozed
+                     ? undefined
+@@ -3714,6 +3885,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           case "split-detach":
+             detachSplitThread(threadKey);
+             return;
++          case "split-nest":
++            openInnerGroupDialog([thread]);
++            return;
+           case "popout":
+             if (wasPoppedOut) closeThreadPopout(threadRef);
+             else popOutThread(threadRef, messages);
+@@ -4420,18 +4594,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           panelCell={splitPanelByKey.get(threadKey)?.cell}
+                           panelCells={splitPanelByKey.get(threadKey)?.cells}
+                           panelPosition={splitRowLinkByKey.get(threadKey)?.panelPosition}
+-                          splitPosition={splitRowLinkByKey.get(threadKey)?.position}
+-                          splitShown={splitRowLinkByKey.get(threadKey)?.shown}
+-                          splitHeaderGroupId={
+-                            splitHeader?.position === "first" ? splitHeader.groupId : undefined
+-                          }
++                          splitLevels={splitLevelsOf(threadKey)}
++                          splitBoxed={splitHeader !== undefined}
+                           splitSorting={
+-                            splitHeader?.position === "first" &&
+-                            !isContextDrag &&
+-                            dragState?.sortingSplit === splitHeader.groupId
++                            splitHeader && !isContextDrag && dragState?.sortingSplit !== undefined
++                              ? splitHeader.path.indexOf(dragState.sortingSplit) + 1
++                              : 0
+                           }
+-                          splitCount={splitHeader?.box.length}
+                           onSplitToggle={toggleSplitGroup}
++                          onSplitGroupDrag={dragSplitGroup}
+                           layout={collapsed ? collapsedRowLayout : rowLayout}
+                           collapsed={collapsed}
+                           onCollapsedChange={
+@@ -4626,17 +4797,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                         if (projectFolders !== null && item.section === "active") continue;
+                         if (item.hidden) continue;
+                         const split = splitHeaderOf(item.key);
+-                        if (split && isInCollapsedSplit(item.key)) {
++                        if (split?.collapsedIn !== undefined) {
++                          const groupId = split.collapsedIn;
+                           items.push(
+                             <SidebarSplitBlock
+-                              key={`split:${split.groupId}`}
+-                              groupId={split.groupId}
++                              key={`split:${groupId}`}
++                              groupId={groupId}
+                               sortableId={item.key}
+                               contextDrag={isContextDrag}
+-                              members={split.box.map((key) => threadByKey.get(key)!)}
+-                              pictures={splitPictures(splitLinks, split.groupId)}
+-                              shown={split.shown}
++                              section={item.section}
++                              link={split}
++                              members={[...splitRowLinkByKey].flatMap(([key, row]) =>
++                                row.path.includes(groupId) &&
++                                sectionByThreadKey.get(key) === item.section
++                                  ? (threadByKey.get(key) ?? [])
++                                  : [],
++                              )}
++                              pictures={splitPictures(splitLinks, groupId)}
+                               onToggle={toggleSplitGroup}
++                              onDragStart={dragSplitGroup}
+                             />,
+                           );
+                           continue;
+diff --git a/apps/web/src/components/SplitGroupSync.tsx b/apps/web/src/components/SplitGroupSync.tsx
+index 0845a8840f9..04eb268fec4 100644
+--- a/apps/web/src/components/SplitGroupSync.tsx
++++ b/apps/web/src/components/SplitGroupSync.tsx
+@@ -18,7 +18,12 @@ import {
+   type SyncedThread,
+   syncSplitGroups,
+ } from "../splitGroupSync";
+-import { readSplitGroups, replaceSplitGroups, subscribeSplitGroups } from "../splitWorkspace";
++import {
++  readSplitGroups,
++  readSplitNesting,
++  replaceSplitGroups,
++  subscribeSplitGroups,
++} from "../splitWorkspace";
+ import { serverEnvironment } from "../state/server";
+ import { environmentThreadShells, threadEnvironment } from "../state/threads";
+ import { useOrchestrationCommand } from "../state/use-orchestration-command";
+@@ -53,16 +58,28 @@ const syncedThreadsAtom = Atom.make((get): readonly SyncedThread[] =>
+     }),
+ );
+ 
++const nestingAtom = Atom.make((get) => {
++  get.addFinalizer(subscribeSplitGroups(() => get.setSelf(JSON.stringify(readSplitNesting()))));
++  return JSON.stringify(readSplitNesting());
++});
++
+ const splitGroupLabelsAtom = Atom.make((get) =>
+-  JSON.stringify([...splitGroupLabels(get(syncedThreadsAtom))]),
++  JSON.stringify([...splitGroupLabels(get(syncedThreadsAtom), JSON.parse(get(nestingAtom)))]),
+ );
+ 
++type SplitGroupLabel = Pick<ThreadGroup, "name" | "icon">;
++
+ /** The name and icon a split group has on the servers. */
+-export function useSplitGroupLabel(
+-  groupId: string,
+-): Pick<ThreadGroup, "name" | "icon"> | undefined {
++export function useSplitGroupLabel(groupId: string): SplitGroupLabel | undefined {
+   const labels = useAtomValue(splitGroupLabelsAtom);
+-  return new Map<string, Pick<ThreadGroup, "name" | "icon">>(JSON.parse(labels)).get(groupId);
++  return new Map<string, SplitGroupLabel>(JSON.parse(labels)).get(groupId);
++}
++
++/** As the hook, read once. */
++export function readSplitGroupLabel(groupId: string): SplitGroupLabel | undefined {
++  return new Map<string, SplitGroupLabel>(
++    JSON.parse(appAtomRegistry.get(splitGroupLabelsAtom)),
++  ).get(groupId);
+ }
+ 
+ interface Sent extends SplitGroupSent {
+@@ -111,8 +128,10 @@ export function SplitGroupSync() {
+       if (!group && now - Date.parse(createdAt) > LAUNCH_JOIN_MS) ungrouped.current.add(key);
+     const groups = readSplitGroups();
+     const marks = readLocalStorageValue(marksKey, NO_MARKS, marksSchema);
++    const nesting = readSplitNesting();
+     const next = syncSplitGroups({
+       groups,
++      nesting,
+       threads,
+       marks,
+       waiting: waiting.current,
+@@ -122,7 +141,8 @@ export function SplitGroupSync() {
+     if (JSON.stringify(next.marks) !== JSON.stringify(marks))
+       writeLocalStorageValue(marksKey, next.marks, NO_MARKS, marksSchema);
+     for (const push of next.pushes) void send(push);
+-    if (next.groups !== groups) replaceSplitGroups(next.groups);
++    if (next.groups !== groups || next.nesting !== nesting)
++      replaceSplitGroups(next.groups, next.nesting);
+   });
+ 
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- carries group changes between the servers' threads and this app's saved layouts, both outside React
+diff --git a/apps/web/src/components/ThreadGroupDialog.tsx b/apps/web/src/components/ThreadGroupDialog.tsx
+index f918a93ede7..6190b29983e 100644
+--- a/apps/web/src/components/ThreadGroupDialog.tsx
++++ b/apps/web/src/components/ThreadGroupDialog.tsx
+@@ -13,7 +13,7 @@ import { lazy, Suspense, useState } from "react";
+ import { create } from "zustand";
+ 
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+-import { withThreadGroup } from "../splitGroupSync";
++import { innerThreadGroup, withThreadGroup } from "../splitGroupSync";
+ import { readEnvironmentThreadGroupsEnabled, readThreadShells } from "../state/entities";
+ import { environmentThreadShells, threadEnvironment } from "../state/threads";
+ import { useOrchestrationCommand } from "../state/use-orchestration-command";
+@@ -38,7 +38,12 @@ const GroupIconEditor = lazy(() => import("./ThreadGroupIconEditor"));
+ 
+ type Thread = EnvironmentThreadShell;
+ type Request =
+-  | { kind: "add"; threads: readonly Thread[] }
++  | {
++      kind: "add";
++      threads: readonly Thread[];
++      /** Makes a new group inside this split group. */
++      inside?: { readonly groupId: string; readonly name: string };
++    }
+   | { kind: "rename" | "dissolve"; threads: readonly Thread[]; group: ThreadGroup };
+ 
+ const useRequest = create<{ request: (Request & { key: string }) | null }>(() => ({
+@@ -133,8 +138,9 @@ const visibleGroupMemberCountAtom = Atom.family((groupId: string) =>
+ 
+ function ThreadGroupDialog({ request, close }: { request: Request; close: () => void }) {
+   const gt = useGT();
++  const inside = request.kind === "add" ? request.inside : undefined;
+   const groups = useAtomValue(
+-    request.kind === "add"
++    request.kind === "add" && !inside
+       ? environmentThreadShells.listedThreadGroupsAtom
+       : EMPTY_THREAD_GROUPS_ATOM,
+   );
+@@ -185,15 +191,23 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
+   };
+ 
+   const title =
+-    request.kind === "rename" ? gt`Edit group` : removing ? gt`Ungroup threads` : gt`Add to group`;
++    request.kind === "rename"
++      ? gt`Edit group`
++      : removing
++        ? gt`Ungroup threads`
++        : inside
++          ? gt`New group in ${{ name: inside.name }}`
++          : gt`Add to group`;
+   const submit = () => {
+     if (busy) return;
+     if (removing) return void apply(null);
+     if (groupName === null || icon === null) return;
++    const id = randomUUID();
+     void apply(
+       request.kind === "rename"
+         ? { id: request.group.id, name: groupName, ...(icon ? { icon } : {}) }
+-        : (namedGroup ?? { id: randomUUID(), name: groupName }),
++        : (namedGroup ??
++            (inside ? innerThreadGroup(id, groupName, inside) : null) ?? { id, name: groupName }),
+     );
+   };
+   return (
+diff --git a/apps/web/src/components/chat/threadContextDrag.ts b/apps/web/src/components/chat/threadContextDrag.ts
+index 0914ae8e2aa..a6447429d17 100644
+--- a/apps/web/src/components/chat/threadContextDrag.ts
++++ b/apps/web/src/components/chat/threadContextDrag.ts
+@@ -52,7 +52,8 @@ export interface ThreadContextDragGhost {
+ let ghost: ThreadContextDragGhost | null = null;
+ const listeners = new Set<() => void>();
+ 
+-function setGhost(next: ThreadContextDragGhost | null) {
++/** The label that follows the pointer while something from the sidebar is dragged. */
++export function setThreadContextDragGhost(next: ThreadContextDragGhost | null) {
+   if (ghost === next) return;
+   ghost = next;
+   for (const listener of listeners) listener();
+@@ -112,7 +113,7 @@ export function moveThreadContextDrag(
+       new CustomEvent(SPLIT_PREVIEW_EVENT, { bubbles: true, detail: splitDrop(thread, point) }),
+     );
+   }
+-  setGhost({ x: point.x, y: point.y, ...label });
++  setThreadContextDragGhost({ x: point.x, y: point.y, ...label });
+ }
+ 
+ export function endThreadContextDrag() {
+@@ -120,7 +121,7 @@ export function endThreadContextDrag() {
+   overTarget = null;
+   overPane?.dispatchEvent(new CustomEvent(SPLIT_PREVIEW_EVENT, { bubbles: true }));
+   overPane = null;
+-  setGhost(null);
++  setThreadContextDragGhost(null);
+ }
+ 
+ export function dropThreadContext(
+diff --git a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+index 8a3b3ec23fe..cece48af1b7 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitBlock.tsx
+@@ -7,10 +7,18 @@ import type { ReactNode } from "react";
+ 
+ import { cn } from "~/lib/utils";
+ import { useUiStateStore } from "../../uiStateStore";
+-import { animateSidebarLayoutChanges } from "../Sidebar.logic";
++import { animateSidebarLayoutChanges, type SidebarSection } from "../Sidebar.logic";
+ import { ThreadGroupIcon } from "../ProjectFavicon";
+ import { useSplitGroupLabel } from "../SplitGroupSync";
+-import { SPLIT_HEADER_CLASS_NAME } from "./SidebarSplitHeader";
++import {
++  SidebarSplitHeader,
++  SPLIT_HEADER_CLASS_NAME,
++  splitBoxClassName,
++  type SplitGroupDragStart,
++  SplitInnerFrames,
++  splitInsetStyle,
++} from "./SidebarSplitHeader";
++import { splitRowFrame, type SplitRowLink } from "./splitLinks";
+ import { SplitPictures, type SplitPicture } from "./SplitSketch";
+ import { resolveHeadingStatus } from "./SidebarThreadGroup";
+ import {
+@@ -25,10 +33,13 @@ export function SidebarSplitBlock(props: {
+   /** The group's first row, whose place in the list this takes. */
+   sortableId: string;
+   contextDrag: boolean;
++  section: SidebarSection;
++  /** The first row's place, which the block takes. Its last box is the collapsed group. */
++  link: SplitRowLink;
+   members: readonly EnvironmentThreadShell[];
+   pictures: readonly SplitPicture[];
+-  shown: boolean;
+   onToggle: (groupId: string) => void;
++  onDragStart: SplitGroupDragStart | undefined;
+ }): ReactNode {
+   const gt = useGT();
+   const label = useSplitGroupLabel(props.groupId);
+@@ -41,57 +52,90 @@ export function SidebarSplitBlock(props: {
+   const heading = resolveHeadingStatus(props.members, localLastVisitedAtById);
+   const status = heading ? resolveThreadStatusPresentation(gt, { ...heading, woke: false }) : null;
+   const titles = props.members.map((member) => member.title.trim() || gt`Thread`).join(", ");
++  const outer = props.link.levels.slice(0, -1);
++  const shown = props.link.levels.at(-1)?.shown === true;
++  const frame = splitRowFrame(outer);
++  const isInner = outer.length > 0;
+   return (
+     <li
+       ref={setNodeRef}
+       data-thread-item={props.sortableId}
++      data-sidebar-section={props.section}
+       data-split-block={props.groupId}
++      data-split-path={[...outer.map(({ groupId }) => groupId), props.groupId].join(" ")}
+       className={cn(
+-        "relative mb-1 h-8 shrink-0 list-none rounded-lg border any-pointer-coarse:h-11 data-split-over:border-primary/70 data-split-over:bg-primary/12",
+-        props.shown
+-          ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
+-          : "border-transparent bg-sidebar-foreground/6",
++        "group/split-block relative shrink-0 list-none",
++        isInner ? cn("py-0.5", splitBoxClassName(outer[0]!)) : "mb-1",
+       )}
+       style={{
++        ...splitInsetStyle(outer.length),
++        ...(frame.below > 0 ? { paddingBottom: `${0.125 + frame.below}rem` } : {}),
+         transform: props.contextDrag ? undefined : CSS.Translate.toString(transform),
+         transition,
+         visibility: transform?.scaleY === 0 ? "hidden" : undefined,
+       }}
+     >
+-      <button
+-        type="button"
+-        data-sidebar-row={`split:${props.groupId}`}
+-        aria-expanded={false}
+-        onClick={() => props.onToggle(props.groupId)}
++      <SplitInnerFrames frames={frame.frames} />
++      {frame.headers.map((header) => (
++        <SidebarSplitHeader
++          key={header.groupId}
++          groupId={header.groupId}
++          count={header.count}
++          inner={header.level > 0}
++          hidden={false}
++          boxed={false}
++          shown={header.shown}
++          style={undefined}
++          onToggle={props.onToggle}
++          onDragStart={props.onDragStart}
++        />
++      ))}
++      <div
++        data-split-block-body={props.groupId}
++        data-split-frame={props.groupId}
+         className={cn(
+-          SPLIT_HEADER_CLASS_NAME,
+-          "h-full ps-3 text-xs font-medium",
+-          props.shown
+-            ? "text-sidebar-foreground"
+-            : "text-sidebar-muted-foreground hover:text-sidebar-foreground",
++          "relative h-8 rounded-lg border any-pointer-coarse:h-11 data-split-over:border-primary/70 data-split-over:bg-primary/12",
++          shown
++            ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
++            : "border-transparent bg-sidebar-foreground/6",
+         )}
+       >
+-        <ChevronDownIcon className="size-3 shrink-0 -rotate-90 text-icon-muted" />
+-        {label?.icon ? <ThreadGroupIcon icon={label.icon} className="size-3.5 shrink-0" /> : null}
+-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+-          <span className="truncate" dir="auto">
+-            {label?.name ?? titles}
+-          </span>
+-          <span className="shrink-0 font-normal text-secondary-label tabular-nums">
+-            {props.members.length}
+-          </span>
+-        </span>
+-        <SplitPictures pictures={props.pictures} label={gt`Side by side`} />
+-        {status ? (
+-          <span className="shrink-0">
+-            <TopStatusIcon
+-              icon={status.icon}
+-              className={status.icon === "waiting" ? "text-info-foreground" : status.className}
+-            />
+-            <span className="sr-only">{status.label}</span>
++        <button
++          type="button"
++          data-sidebar-row={`split:${props.groupId}`}
++          aria-expanded={false}
++          onClick={() => props.onToggle(props.groupId)}
++          onPointerDown={(event) => props.onDragStart?.(props.groupId, event)}
++          className={cn(
++            SPLIT_HEADER_CLASS_NAME,
++            "h-full ps-3 text-xs font-medium",
++            shown
++              ? "text-sidebar-foreground"
++              : "text-sidebar-muted-foreground hover:text-sidebar-foreground",
++          )}
++        >
++          <ChevronDownIcon className="size-3 shrink-0 -rotate-90 text-icon-muted" />
++          {label?.icon ? <ThreadGroupIcon icon={label.icon} className="size-3.5 shrink-0" /> : null}
++          <span className="flex min-w-0 flex-1 items-center gap-1.5">
++            <span className="truncate" dir="auto">
++              {label?.name ?? titles}
++            </span>
++            <span className="shrink-0 font-normal text-secondary-label tabular-nums">
++              {props.members.length}
++            </span>
+           </span>
+-        ) : null}
+-      </button>
++          <SplitPictures pictures={props.pictures} label={gt`Side by side`} />
++          {status ? (
++            <span className="shrink-0">
++              <TopStatusIcon
++                icon={status.icon}
++                className={status.icon === "waiting" ? "text-info-foreground" : status.className}
++              />
++              <span className="sr-only">{status.label}</span>
++            </span>
++          ) : null}
++        </button>
++      </div>
+     </li>
+   );
+ }
+diff --git a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+index 8cd02f5a107..5ef479b88b8 100644
+--- a/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarSplitHeader.tsx
+@@ -1,24 +1,75 @@
+ import { useGT } from "gt-react";
+ import { ChevronDownIcon } from "lucide-react";
+-import type { CSSProperties } from "react";
++import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
+ 
+ import { cn } from "~/lib/utils";
+ import { ThreadGroupIcon } from "../ProjectFavicon";
+ import { useSplitGroupLabel } from "../SplitGroupSync";
++import type { SplitRowFrame, SplitRowLevel } from "./splitLinks";
+ 
+ export const SPLIT_HEADER_CLASS_NAME =
+   "flex w-full cursor-pointer items-center gap-2 rounded-md ps-2.5 pe-2.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+ 
+-/** The line above a split group's rows. It draws inside the first row, so the two move together. */
++export type SplitGroupDragStart = (groupId: string, event: ReactPointerEvent<HTMLElement>) => void;
++
++const boxClassName = (shown: boolean) =>
++  shown
++    ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
++    : "border-sidebar-foreground/15 bg-sidebar-foreground/3";
++
++/** The outermost box, which a row draws as its own border. Rows overlap the list gap to share it. */
++export const splitBoxClassName = ({ position, shown }: SplitRowLevel) =>
++  cn(
++    "relative border-x px-(--split-inset) data-split-over:border-primary/70 data-split-over:bg-primary/12",
++    boxClassName(shown),
++    (position === "first" || position === "only") && "rounded-t-lg border-t",
++    (position === "last" || position === "only") && "mb-1 rounded-b-lg border-b",
++    (position === "middle" || position === "last") && "-mt-px",
++  );
++
++/** How far a row is inside its boxes, in rem. */
++const splitInset = (level: number) => 0.125 + level * 0.3125;
++export const splitInsetStyle = (levels: number) =>
++  ({ "--split-inset": `${splitInset(Math.max(0, levels - 1))}rem` }) as CSSProperties;
++
++/** The inner boxes around a row, drawn behind it. */
++export function SplitInnerFrames(props: { frames: SplitRowFrame["frames"] }) {
++  return props.frames.map(({ groupId, level, shown, top, bottom }) => (
++    <span
++      key={groupId}
++      aria-hidden
++      data-split-frame={groupId}
++      className={cn(
++        "pointer-events-none absolute border-x data-split-over:border-primary/70 data-split-over:bg-primary/12",
++        boxClassName(shown),
++        top !== undefined && "rounded-t-md border-t",
++        bottom !== undefined && "rounded-b-md border-b",
++      )}
++      style={{
++        insetInline: `${splitInset(level) - 0.125}rem`,
++        top: top === undefined ? -1 : `${top}rem`,
++        bottom: bottom === undefined ? 0 : `${bottom}rem`,
++      }}
++    />
++  ));
++}
++
++/**
++ * The line above a split group's rows. It draws inside the first row, so the two move together.
++ * Dragging it moves the whole group.
++ */
+ export function SidebarSplitHeader(props: {
+   groupId: string;
+   count: number;
++  /** The group is inside another one. */
++  inner: boolean;
+   hidden: boolean;
+   /** The row that draws the top of the box is lifted, so the header draws it. */
+   boxed: boolean;
+-  shown: boolean | undefined;
++  shown: boolean;
+   style: CSSProperties | undefined;
+   onToggle: (groupId: string) => void;
++  onDragStart: SplitGroupDragStart | undefined;
+ }) {
+   const gt = useGT();
+   const label = useSplitGroupLabel(props.groupId);
+@@ -26,19 +77,21 @@ export function SidebarSplitHeader(props: {
+     <button
+       type="button"
+       data-sidebar-row={`split:${props.groupId}`}
++      data-split-header={props.groupId}
+       aria-expanded
+       onClick={() => props.onToggle(props.groupId)}
+       // The row around it starts a thread drag.
+-      onPointerDown={(event) => event.stopPropagation()}
++      onPointerDown={(event) => {
++        event.stopPropagation();
++        props.onDragStart?.(props.groupId, event);
++      }}
+       style={props.style}
+       className={cn(
+         SPLIT_HEADER_CLASS_NAME,
+-        "h-7 text-xs font-medium text-sidebar-muted-foreground hover:text-sidebar-foreground",
++        "relative h-7 text-xs font-medium text-sidebar-muted-foreground hover:text-sidebar-foreground",
++        props.inner && "mt-0.75",
+         props.boxed && "rounded-b-none border-x border-t",
+-        props.boxed &&
+-          (props.shown
+-            ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
+-            : "border-sidebar-foreground/15 bg-sidebar-foreground/3"),
++        props.boxed && boxClassName(props.shown),
+         props.hidden && "invisible",
+       )}
+     >
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index f972e29713b..30761b9bf1a 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -177,9 +177,15 @@ import {
+ import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
+ import { observeVisibleAnimation } from "~/lib/visibleAnimation";
+ import { useThreadHasUnsentDraft } from "../../composerDraftStore";
+-import type { SplitRowPosition } from "./splitLinks";
++import { splitRowFrame, type SplitRowLevel, type SplitRowPosition } from "./splitLinks";
+ import { SplitSketch } from "./SplitSketch";
+-import { SidebarSplitHeader } from "./SidebarSplitHeader";
++import {
++  SidebarSplitHeader,
++  splitBoxClassName,
++  type SplitGroupDragStart,
++  SplitInnerFrames,
++  splitInsetStyle,
++} from "./SidebarSplitHeader";
+ import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
+ 
+ // The fields thread rows show. Provider status pushes refresh `checkedAt`,
+@@ -1049,16 +1055,14 @@ type SidebarThreadRowProps = {
+   panelCells?: string | undefined;
+   /** The row's place in the card around its group's side by side threads. */
+   panelPosition?: SplitRowPosition | undefined;
+-  /** Cards linked in a split group: the row's place in the group's box. */
+-  splitPosition?: SplitRowPosition | undefined;
+-  /** The split group is on screen. */
+-  splitShown?: boolean | undefined;
+-  /** The first row of a box carries its header: the group, and how many rows the box has. */
+-  splitHeaderGroupId?: string | undefined;
+-  splitCount?: number | undefined;
+-  /** The group's rows are being sorted. The header this row holds stays where it is. */
+-  splitSorting?: boolean | undefined;
++  /** The boxes of split groups around the row, as JSON of `SplitRowLevel`s from the outermost. */
++  splitLevels?: string | undefined;
++  /** The first row of a box carries its header. False for a lone thread, whose box has none. */
++  splitBoxed?: boolean | undefined;
++  /** How many of the boxes stay behind with their headers while the rows inside are sorted. */
++  splitSorting?: number | undefined;
+   onSplitToggle?: ((groupId: string) => void) | undefined;
++  onSplitGroupDrag?: SplitGroupDragStart | undefined;
+   layout: SidebarRowLayout;
+   /** The row takes one line, and `layout` already leaves the rest out. */
+   collapsed?: boolean | undefined;
+@@ -1481,10 +1485,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+   // A row being dragged leaves the box until it lands.
+   const dragging =
+     props.sortable?.isDragging === true || (variant === "card" && props.followsGroupDrag === true);
+-  const { panelPosition } = props;
++  const { panelPosition, splitSorting = 0 } = props;
++  const splitLevels: readonly SplitRowLevel[] = props.splitLevels
++    ? JSON.parse(props.splitLevels)
++    : [];
++  const splitFrame = splitRowFrame(splitLevels);
++  const splitHeaders = props.splitBoxed && props.onSplitToggle ? splitFrame.headers : [];
++  const splitAbove = splitHeaders.length > 0 ? splitFrame.above : 0;
++  const ownPosition = splitLevels.at(-1)?.position;
+   const endsSet =
+     (panelPosition === "last" || panelPosition === "only") &&
+-    (props.splitPosition === "first" || props.splitPosition === "middle");
++    (ownPosition === "first" || ownPosition === "middle");
+   const panelSketch =
+     props.panelColor && props.panelCells && props.panelCell !== undefined && !dragging ? (
+       <SplitSketch
+@@ -2123,7 +2134,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+       })}rem`;
+   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
+ 
+-  const splitPosition = dragging ? undefined : props.splitPosition;
++  const splitBox = dragging ? undefined : splitLevels[0];
+ 
+   if (variant !== "card") {
+     const outline = variant === "outline";
+@@ -2455,79 +2466,88 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+         "list-none py-0.5",
+         endsSet && "pb-2",
+         // The header leaves the row's own bounds while it stays behind.
+-        !props.splitSorting && "[content-visibility:auto]",
++        splitSorting === 0 && "[content-visibility:auto]",
+         dragging && "relative z-20",
+-        dragging && panelPosition && "border-x border-transparent px-0.5",
++        dragging && panelPosition && "border-x border-transparent px-(--split-inset)",
+         props.dragInGroup && "ps-5",
+-        splitPosition &&
+-          cn(
+-            // Paint stops at the row, so linked rows overlap the list gap to share one box.
+-            "relative border-x px-0.5 data-split-over:border-primary/70 data-split-over:bg-primary/12",
+-            props.splitShown
+-              ? "border-sidebar-foreground/30 bg-sidebar-foreground/6"
+-              : "border-sidebar-foreground/15 bg-sidebar-foreground/3",
+-            (splitPosition === "first" || splitPosition === "only") && "rounded-t-lg border-t",
+-            (splitPosition === "last" || splitPosition === "only") && "mb-1 rounded-b-lg border-b",
+-            (splitPosition === "middle" || splitPosition === "last") && "-mt-px",
+-          ),
++        splitBox && splitBoxClassName(splitBox),
+       )}
+-      data-split-link={splitPosition}
++      data-split-link={splitBox?.position}
++      data-split-path={splitBox ? splitLevels.map(({ groupId }) => groupId).join(" ") : undefined}
+       data-follows-drag={props.followsGroupDrag ? "" : undefined}
+       style={{
+         ...sortableRootProps.style,
+-        containIntrinsicSize: `auto ${
+-          props.splitHeaderGroupId ? `calc(${cardHeight} + 1.75rem)` : cardHeight
+-        }`,
++        ...splitInsetStyle(splitLevels.length),
++        ...(splitFrame.below > 0 ? { paddingBottom: `${0.125 + splitFrame.below}rem` } : {}),
++        containIntrinsicSize: `auto calc(${cardHeight} + ${splitAbove + splitFrame.below}rem)`,
+       }}
+     >
+-      {props.splitHeaderGroupId && props.onSplitToggle ? (
+-        <SidebarSplitHeader
+-          groupId={props.splitHeaderGroupId}
+-          count={props.splitCount ?? 0}
+-          // Keeps its room while the row is dragged, so the list does not jump.
+-          hidden={splitPosition === undefined && !props.splitSorting}
+-          boxed={splitPosition === undefined}
+-          shown={props.splitShown}
+-          style={
+-            !props.splitSorting
+-              ? undefined
+-              : props.followsGroupDrag
+-                ? {
+-                    transform: `translate3d(0, calc(-1 * var(${SIDEBAR_GROUP_DRAG_OFFSET}, 0px)), 0)`,
+-                  }
+-                : sortable?.transform
++      {splitBox ? <SplitInnerFrames frames={splitFrame.frames} /> : null}
++      {splitHeaders.map((header) => {
++        const stays = header.level < splitSorting;
++        return (
++          <SidebarSplitHeader
++            key={header.groupId}
++            groupId={header.groupId}
++            count={header.count}
++            inner={header.level > 0}
++            // Keeps its room while the row is dragged, so the list does not jump.
++            hidden={splitBox === undefined && !stays}
++            boxed={splitBox === undefined}
++            shown={header.shown}
++            style={
++              !stays
++                ? undefined
++                : props.followsGroupDrag
+                   ? {
+-                      transform: `translate3d(0, ${-sortable.transform.y}px, 0)`,
+-                      transition: sortable.transition,
++                      transform: `translate3d(0, calc(-1 * var(${SIDEBAR_GROUP_DRAG_OFFSET}, 0px)), 0)`,
+                     }
+-                  : undefined
+-          }
+-          onToggle={props.onSplitToggle}
+-        />
+-      ) : null}
++                  : sortable?.transform
++                    ? {
++                        transform: `translate3d(0, ${-sortable.transform.y}px, 0)`,
++                        transition: sortable.transition,
++                      }
++                    : undefined
++            }
++            onToggle={props.onSplitToggle!}
++            onDragStart={props.onSplitGroupDrag}
++          />
++        );
++      })}
+       {panelPosition ? (
+         <>
+           <span
+             aria-hidden
+             className={cn(
+-              "pointer-events-none absolute inset-x-0.5 border-x border-sidebar-foreground/20 bg-sidebar-foreground/8",
+-              props.splitHeaderGroupId ? "top-7.5" : "-top-px",
++              "pointer-events-none absolute inset-x-(--split-inset) border-x border-sidebar-foreground/20 bg-sidebar-foreground/8",
++              splitAbove === 0 && "-top-px",
+               panelPosition === "first" || panelPosition === "only"
+                 ? "rounded-t-md border-t"
+                 : "border-t border-t-sidebar-foreground/12",
+               panelPosition === "last" || panelPosition === "only"
+-                ? cn("rounded-b-md border-b", endsSet ? "bottom-2" : "bottom-0.5")
++                ? cn("rounded-b-md border-b", endsSet && "bottom-2")
+                 : "bottom-0",
+             )}
++            style={{
++              ...(splitAbove > 0 ? { top: `${0.125 + splitAbove}rem` } : {}),
++              ...((panelPosition === "last" || panelPosition === "only") && !endsSet
++                ? { bottom: `${0.125 + splitFrame.below}rem` }
++                : {}),
++            }}
+           />
+           <span
+             aria-hidden
+             className={cn(
+-              "pointer-events-none absolute start-1.25 z-20 w-0.75 rounded-full bg-(--split-color)",
+-              props.splitHeaderGroupId ? "top-9" : "top-2",
+-              endsSet ? "bottom-3.5" : "bottom-2",
++              "pointer-events-none absolute start-[calc(var(--split-inset)+0.1875rem)] z-20 w-0.75 rounded-full bg-(--split-color)",
++              endsSet && "bottom-3.5",
+             )}
+-            style={{ "--split-color": props.panelColor } as CSSProperties}
++            style={
++              {
++                "--split-color": props.panelColor,
++                top: `${0.5 + splitAbove}rem`,
++                ...(endsSet ? {} : { bottom: `${0.5 + splitFrame.below}rem` }),
++              } as CSSProperties
++            }
+           />
+         </>
+       ) : null}
+diff --git a/apps/web/src/components/sidebar/splitDrag.ts b/apps/web/src/components/sidebar/splitDrag.ts
+new file mode 100644
+index 00000000000..d05c86d8203
+--- /dev/null
++++ b/apps/web/src/components/sidebar/splitDrag.ts
+@@ -0,0 +1,301 @@
++import { splitGroupUnit } from "../../splitNesting";
++import { setThreadContextDragGhost } from "../chat/threadContextDrag";
++
++/** How far inside a group's box a dragged thread joins it. The edges still sort past the box. */
++const JOIN_EDGE = 8;
++/** A dragged group goes past a box over a larger part of it, as boxes often touch each other. */
++const GROUP_EDGE = 40;
++const GROUP_EDGE_SHARE = 0.3;
++const START_DISTANCE = 5;
++const SCROLL_EDGE = 40;
++const MAX_SCROLL_STEP = 14;
++
++const ROWS = "li[data-thread-item]";
++const pathOf = (row: HTMLElement) => row.dataset.splitPath?.split(" ") ?? [];
++
++interface SplitBox {
++  readonly groupId: string;
++  readonly parent: string | null;
++  readonly path: readonly string[];
++  /** The box's first row. */
++  readonly row: string;
++  readonly collapsed: boolean;
++  readonly top: number;
++  bottom: number;
++}
++
++/** Every group's box as laid out. Rows shift while they sort, so this reads their resting places. */
++function splitBoxes(list: HTMLElement): ReadonlyMap<string, SplitBox> {
++  const boxes = new Map<string, SplitBox>();
++  for (const row of list.querySelectorAll<HTMLElement>(`${ROWS}[data-split-path]`)) {
++    const path = pathOf(row);
++    for (const [index, groupId] of path.entries()) {
++      const bottom = row.offsetTop + row.offsetHeight;
++      const known = boxes.get(groupId);
++      if (known) {
++        known.bottom = bottom;
++        continue;
++      }
++      const header = row.querySelector<HTMLElement>(
++        `[data-split-header="${CSS.escape(groupId)}"], [data-split-block-body="${CSS.escape(groupId)}"]`,
++      );
++      boxes.set(groupId, {
++        groupId,
++        parent: path[index - 1] ?? null,
++        path: path.slice(0, index + 1),
++        row: row.dataset.threadItem ?? "",
++        collapsed: row.dataset.splitBlock === groupId,
++        top: row.offsetTop + (header?.offsetParent === row ? header.offsetTop : 0),
++        bottom,
++      });
++    }
++  }
++  return boxes;
++}
++
++function listScale(list: HTMLElement) {
++  const bounds = list.getBoundingClientRect();
++  return { bounds, scale: list.offsetHeight > 0 ? bounds.height / list.offsetHeight : 1 };
++}
++
++/** The innermost group whose box a dragged thread is over, and that box's first row. */
++export function splitBoxAt(
++  list: HTMLElement,
++  point: { y: number },
++): Pick<SplitBox, "groupId" | "row"> | null {
++  const { bounds, scale } = listScale(list);
++  const y = (point.y - bounds.top) / scale;
++  let found: SplitBox | null = null;
++  for (const box of splitBoxes(list).values())
++    if (
++      y >= box.top + JOIN_EDGE &&
++      y < box.bottom - JOIN_EDGE &&
++      (found?.path.length ?? 0) < box.path.length
++    )
++      found = box;
++  return found;
++}
++
++/** Highlights the box of the group that a drop would join. */
++export function markSplitBox(list: HTMLElement | null, groupId: string | null) {
++  for (const row of list?.querySelectorAll<HTMLElement>(`${ROWS}[data-split-path]`) ?? []) {
++    row.toggleAttribute("data-split-over", groupId !== null && pathOf(row)[0] === groupId);
++    for (const frame of row.querySelectorAll<HTMLElement>("[data-split-frame]"))
++      frame.toggleAttribute("data-split-over", frame.dataset.splitFrame === groupId);
++  }
++}
++
++/** Where a dragged group goes: in which group, or none, and before which thread or group there. */
++export interface SplitGroupPlace {
++  readonly container: string | null;
++  /** Null puts it last. */
++  readonly before: string | null;
++}
++
++interface Unit {
++  readonly id: string;
++  readonly top: number;
++  bottom: number;
++}
++
++function unitsIn(
++  list: HTMLElement,
++  boxes: ReadonlyMap<string, SplitBox>,
++  container: string | null,
++  isRootRow: (key: string) => boolean,
++): readonly Unit[] {
++  const units: Unit[] = [];
++  for (const row of list.querySelectorAll<HTMLElement>(ROWS)) {
++    const key = row.dataset.threadItem ?? "";
++    const path = pathOf(row);
++    const at = container === null ? 0 : path.indexOf(container) + 1;
++    if (container === null ? !isRootRow(key) : at === 0) continue;
++    const group = path[at];
++    const id = group === undefined ? key : splitGroupUnit(group);
++    const bottom = row.offsetTop + row.offsetHeight;
++    const last = units.at(-1);
++    if (last?.id === id) {
++      last.bottom = bottom;
++      continue;
++    }
++    const surface = row.querySelector<HTMLElement>(`[data-sidebar-row="${CSS.escape(key)}"]`);
++    const top =
++      group === undefined
++        ? row.offsetTop + (surface?.offsetParent === row ? surface.offsetTop : 0)
++        : boxes.get(group)!.top;
++    units.push({ id, top, bottom });
++  }
++  return units;
++}
++
++/** The place at `y`, with where to draw the line that shows it. Null over the group itself. */
++export function splitGroupPlaceAt(
++  list: HTMLElement,
++  y: number,
++  groupId: string,
++  isRootRow: (key: string) => boolean,
++): (SplitGroupPlace & { readonly line: number; readonly depth: number }) | null {
++  const boxes = splitBoxes(list);
++  const dragged = boxes.get(groupId);
++  const isOver = (box: SplitBox) => y >= box.top && y < box.bottom;
++  let container: string | null = null;
++  let beside: { readonly box: SplitBox; readonly after: boolean } | null = null;
++  for (;;) {
++    const around: string | null = container;
++    const next: SplitBox | undefined = [...boxes.values()].find(
++      (box) => box.parent === around && isOver(box),
++    );
++    if (!next) break;
++    if (next.groupId === groupId) return null;
++    if (container === null && !isRootRow(next.row)) return null;
++    const height = next.bottom - next.top;
++    const edge = dragged?.path.includes(next.groupId)
++      ? JOIN_EDGE
++      : Math.min(GROUP_EDGE, height * GROUP_EDGE_SHARE);
++    if (y < next.top + edge || y >= next.bottom - edge) {
++      beside = { box: next, after: y >= next.bottom - edge };
++      break;
++    }
++    container = next.groupId;
++  }
++  const units = unitsIn(list, boxes, container, isRootRow);
++  const collapsed = container !== null && boxes.get(container)?.collapsed === true;
++  let at = beside
++    ? units.findIndex(({ id }) => id === splitGroupUnit(beside.box.groupId)) + Number(beside.after)
++    : units.findIndex(({ top, bottom }) => y < (top + bottom) / 2);
++  if (at < 0 || collapsed) at = units.length;
++  const own = units.findIndex(({ id }) => id === splitGroupUnit(groupId));
++  if (own >= 0 && (at === own || at === own + 1)) return null;
++  const after = units[at - 1];
++  const before = units[at];
++  if (!after && !before) return null;
++  return {
++    container,
++    before: collapsed ? null : (before?.id ?? null),
++    line: collapsed
++      ? Number.NaN
++      : after && before
++        ? (after.bottom + before.top) / 2
++        : (before?.top ?? after!.bottom),
++    depth: container === null ? 0 : boxes.get(container)!.path.length,
++  };
++}
++
++function scrollParent(element: HTMLElement): HTMLElement | null {
++  for (let at = element.parentElement; at; at = at.parentElement)
++    if (/auto|scroll/.test(getComputedStyle(at).overflowY)) return at;
++  return null;
++}
++
++/**
++ * Drags a whole group by its header. A line shows where it goes, and the box it would go into
++ * lights up. Touch scrolls the list instead.
++ */
++export function startSplitGroupDrag(
++  start: PointerEvent,
++  options: {
++    readonly list: HTMLElement;
++    readonly groupId: string;
++    readonly title: string;
++    readonly count: number;
++    readonly isRootRow: (key: string) => boolean;
++    readonly onDrop: (place: SplitGroupPlace) => void;
++  },
++) {
++  if (start.button !== 0 || start.pointerType === "touch") return;
++  const { list, groupId } = options;
++  const scroller = scrollParent(list);
++  let point = { x: start.clientX, y: start.clientY };
++  let place: ReturnType<typeof splitGroupPlaceAt> = null;
++  let line: HTMLElement | null = null;
++  let frame = 0;
++
++  const show = () => {
++    const { bounds, scale } = listScale(list);
++    const outside = point.x < bounds.left - 24 || point.x > bounds.right + 24;
++    place = outside
++      ? null
++      : splitGroupPlaceAt(list, (point.y - bounds.top) / scale, groupId, options.isRootRow);
++    const from = list.querySelector<HTMLElement>(
++      `${ROWS}[data-split-path~="${CSS.escape(groupId)}"]`,
++    );
++    const parent = from ? (pathOf(from)[pathOf(from).indexOf(groupId) - 1] ?? null) : null;
++    markSplitBox(list, place && place.container !== parent ? place.container : null);
++    for (const row of list.querySelectorAll<HTMLElement>(ROWS))
++      row.toggleAttribute("data-split-dragged", pathOf(row).includes(groupId));
++    setThreadContextDragGhost({ ...point, title: options.title, count: options.count });
++    if (!line) return;
++    line.hidden = !place || Number.isNaN(place.line);
++    if (!place || line.hidden) return;
++    const inset = 4 + place.depth * 6;
++    line.style.top = `${bounds.top + place.line * scale - 1}px`;
++    line.style.left = `${bounds.left + inset}px`;
++    line.style.width = `${bounds.width - 2 * inset}px`;
++  };
++  const scroll = () => {
++    if (scroller) {
++      const { top, bottom } = scroller.getBoundingClientRect();
++      const past =
++        Math.max(top + SCROLL_EDGE - point.y, 0) - Math.max(point.y - bottom + SCROLL_EDGE, 0);
++      const before = scroller.scrollTop;
++      scroller.scrollTop -= Math.sign(past) * Math.min(MAX_SCROLL_STEP, Math.abs(past) / 3);
++      if (scroller.scrollTop !== before) show();
++    }
++    frame = requestAnimationFrame(scroll);
++  };
++  const move = (event: PointerEvent) => {
++    if (event.pointerId !== start.pointerId) return;
++    point = { x: event.clientX, y: event.clientY };
++    if (!line) {
++      if (Math.hypot(point.x - start.clientX, point.y - start.clientY) < START_DISTANCE) return;
++      line = document.createElement("div");
++      line.dataset.splitDropLine = "";
++      document.body.append(line);
++      list.toggleAttribute("data-split-dragging", true);
++      frame = requestAnimationFrame(scroll);
++    }
++    event.preventDefault();
++    show();
++  };
++  const stop = () => {
++    window.removeEventListener("pointermove", move);
++    window.removeEventListener("pointerup", drop);
++    window.removeEventListener("pointercancel", stop);
++    window.removeEventListener("blur", stop);
++    window.removeEventListener("keydown", cancel, true);
++    cancelAnimationFrame(frame);
++    if (!line) return;
++    line.remove();
++    list.removeAttribute("data-split-dragging");
++    markSplitBox(list, null);
++    for (const row of list.querySelectorAll("[data-split-dragged]"))
++      row.removeAttribute("data-split-dragged");
++    setThreadContextDragGhost(null);
++  };
++  const drop = (event: PointerEvent) => {
++    if (event.pointerId !== start.pointerId) return;
++    const dragged = line !== null;
++    const to = place;
++    stop();
++    if (!dragged) return;
++    // The header would take the click that ends the drag as a wish to fold.
++    const swallow = (click: MouseEvent) => {
++      click.preventDefault();
++      click.stopPropagation();
++    };
++    window.addEventListener("click", swallow, { capture: true, once: true });
++    setTimeout(() => window.removeEventListener("click", swallow, true));
++    if (to) options.onDrop({ container: to.container, before: to.before });
++  };
++  const cancel = (event: KeyboardEvent) => {
++    if (event.key !== "Escape" || !line) return;
++    event.preventDefault();
++    event.stopPropagation();
++    stop();
++  };
++  window.addEventListener("pointermove", move);
++  window.addEventListener("pointerup", drop);
++  window.addEventListener("pointercancel", stop);
++  window.addEventListener("blur", stop);
++  window.addEventListener("keydown", cancel, true);
++}
+diff --git a/apps/web/src/components/sidebar/splitLinks.test.ts b/apps/web/src/components/sidebar/splitLinks.test.ts
+index 3dec89f89e0..f765a480999 100644
+--- a/apps/web/src/components/sidebar/splitLinks.test.ts
++++ b/apps/web/src/components/sidebar/splitLinks.test.ts
+@@ -8,6 +8,7 @@ import {
+   sortSplitBox,
+   splitPanels,
+   sectionSplitLinks,
++  splitRowFrame,
+   splitRowLinks,
+ } from "./splitLinks";
+ 
+@@ -101,7 +102,9 @@ describe("split links", () => {
+       [["p"], ["a", "b", "c", "d", "e", "x"]],
+       [link("one", ["a", "b", "c"], true), link("two", ["d", "e", "p"])],
+     );
+-    expect([...rows].map(([key, { position, shown }]) => [key, position, shown])).toEqual([
++    expect(
++      [...rows].map(([key, { levels }]) => [key, levels[0]?.position, levels[0]?.shown]),
++    ).toEqual([
+       ["p", "only", false],
+       ["a", "first", true],
+       ["b", "middle", true],
+@@ -112,4 +115,70 @@ describe("split links", () => {
+     expect(rows.get("b")).toMatchObject({ groupId: "one", box: ["a", "b", "c"] });
+     expect(rows.get("p")?.box).toEqual(["p"]);
+   });
++
++  describe("nested", () => {
++    const snapshot = JSON.stringify([
++      { ...link("top", ["a", "b"]), order: ["a", "group:mid", "b"] },
++      { ...link("mid", ["c"]), parent: "top", order: ["group:low", "c"] },
++      { ...link("low", ["d", "e"], true), parent: "mid" },
++      link("other", ["y", "z"]),
++    ]);
++    const links = readSplitLinks(snapshot);
++    const keys = ["a", "d", "e", "c", "b"];
++    const placesOf = (rows: ReturnType<typeof splitRowLinks>, key: string) =>
++      rows
++        .get(key)
++        ?.levels.map(({ groupId, position, count }) => `${groupId} ${position} ${count}`);
++
++    it("lists an inner group at its place in the outer one, and all of them as one", () => {
++      expect(links.map(({ groupId, rows }) => [groupId, rows?.join("")])).toEqual([
++        ["top", "adecb"],
++        ["mid", "dec"],
++        ["low", "de"],
++        ["other", "yz"],
++      ]);
++      expect(
++        clusterSplitLinks(["x", "e", "y", "b", "a", "c", "z", "d"], links, (key) => key),
++      ).toEqual(["x", ...keys, "y", "z"]);
++      expect(sectionSplitLinks(["d"], ["a", "x"], links, (key) => key)).toEqual({
++        pinned: ["a", "d"],
++        active: ["x"],
++      });
++    });
++
++    it("draws a box around each level", () => {
++      const rows = splitRowLinks([["x", ...keys]], links);
++      expect(placesOf(rows, "a")).toEqual(["top first 5"]);
++      expect(placesOf(rows, "d")).toEqual(["top middle 5", "mid first 3", "low first 2"]);
++      expect(placesOf(rows, "e")).toEqual(["top middle 5", "mid middle 3", "low last 2"]);
++      expect(placesOf(rows, "c")).toEqual(["top middle 5", "mid last 3"]);
++      expect(rows.get("a")!.levels[0]!.shown).toBe(true);
++      const frame = splitRowFrame(rows.get("d")!.levels);
++      expect(frame.headers.map(({ groupId }) => groupId)).toEqual(["mid", "low"]);
++      expect(frame.frames.map(({ top, bottom }) => [top !== undefined, bottom])).toEqual([
++        [true, undefined],
++        [true, undefined],
++      ]);
++      expect(splitRowFrame(rows.get("c")!.levels).frames[0]!.bottom).toBeGreaterThan(0);
++    });
++
++    it("folds a group with everything inside it into one line", () => {
++      const rows = splitRowLinks([keys], links, ["mid"]);
++      expect(rows.get("d")).toMatchObject({ collapsedIn: "mid", hidden: false });
++      expect(placesOf(rows, "d")).toEqual(["top middle 5", "mid only 3"]);
++      expect(["e", "c"].map((key) => rows.get(key)!.hidden)).toEqual([true, true]);
++      expect(placesOf(rows, "b")).toEqual(["top last 5"]);
++      expect(
++        [...splitRowLinks([keys], links, ["mid", "top"]).values()].map((row) => row.hidden),
++      ).toEqual([false, true, true, true, true]);
++    });
++
++    it("sorts a thread past an inner group as a whole", () => {
++      const rows = splitRowLinks([keys], links);
++      expect(sortSplitBox(rows, "a", "d")).toEqual(["group:mid", "a", "b"]);
++      expect(sortSplitBox(rows, "b", "c")).toEqual(["a", "b", "group:mid"]);
++      expect(sortSplitBox(rows, "c", "e")).toEqual(["c", "group:low"]);
++      expect(sortSplitBox(rows, "c", "a")).toBeNull();
++    });
++  });
+ });
+diff --git a/apps/web/src/components/sidebar/splitLinks.ts b/apps/web/src/components/sidebar/splitLinks.ts
+index 1e531b428c8..6fcffea7e79 100644
+--- a/apps/web/src/components/sidebar/splitLinks.ts
++++ b/apps/web/src/components/sidebar/splitLinks.ts
+@@ -1,22 +1,53 @@
+ import { splitColorCss } from "../../splitColors";
+ import { useComposerDraftStore } from "../../composerDraftStore";
+ import { DraftId } from "../../lib/draftId";
+-import { type SplitLink, splitTargetKey } from "../../splitWorkspace";
++import { splitGroupUnit } from "../../splitNesting";
++import { type SplitLink as SavedLink, splitTargetKey } from "../../splitWorkspace";
+ import type { SplitPicture } from "./SplitSketch";
+ 
+ export type SplitRowPosition = "only" | "first" | "middle" | "last";
+ 
++/** A group with the groups inside it. */
++export interface SplitLink extends SavedLink {
++  /** The groups around it, from the outermost, and itself. */
++  readonly path?: readonly string[];
++  /** Every thread in it or in a group inside it, in the order they list. */
++  readonly rows?: readonly string[];
++  /** Its threads and inner groups, in the order they list. Threads side by side are one after another. */
++  readonly units?: readonly string[];
++}
++
++const linkRows = (link: SplitLink) => link.rows ?? link.members.map(({ key }) => key);
++const linkPath = (link: SplitLink) => link.path ?? [link.groupId];
++const isRoot = (link: SplitLink) => linkPath(link).length === 1;
++
++/** One of the boxes a row is in. */
++export interface SplitRowLevel {
++  readonly groupId: string;
++  readonly position: SplitRowPosition;
++  /** How many of the group's threads list here. */
++  readonly count: number;
++  readonly shown: boolean;
++}
++
+ export interface SplitRowLink {
++  /** The group the thread itself is in. */
+   readonly groupId: string;
+-  /** Every row of this box, from its first. */
++  /** The boxes around the row, from the outermost. Empty for a row that a collapsed group hides. */
++  readonly levels: readonly SplitRowLevel[];
++  /** The groups around the row, from the outermost. */
++  readonly path: readonly string[];
++  /** The collapsed group whose one line stands for this row. */
++  readonly collapsedIn: string | undefined;
++  /** Another row of its collapsed group holds that line. */
++  readonly hidden: boolean;
++  /** Every row of its group's box, from the first, those of inner groups included. */
+   readonly box: readonly string[];
+   /** The rows that move as one with this row: those whose panels are side by side, or it alone. */
+   readonly block: readonly string[];
+   readonly color: string;
+-  readonly position: SplitRowPosition;
+   /** The row's place among the threads whose panels are side by side. */
+   readonly panelPosition: SplitRowPosition | undefined;
+-  readonly shown: boolean;
+ }
+ 
+ /** A draft sent from a group that is off screen lists as the thread it became. */
+@@ -28,24 +59,51 @@ function listedKey(key: string): string {
+ }
+ 
+ export function readSplitLinks(snapshot: string): readonly SplitLink[] {
+-  return (JSON.parse(snapshot) as SplitLink[]).map((link) => {
+-    const places = new Map(link.order?.map((key, index) => [listedKey(key), index]));
+-    const placeOf = ({ key }: { key: string }) => places.get(key) ?? places.size;
+-    const members = link.members.map((member) => ({ ...member, key: listedKey(member.key) }));
++  const saved = (JSON.parse(snapshot) as SavedLink[]).map((link) => ({
++    ...link,
++    members: link.members.map((member) => ({ ...member, key: listedKey(member.key) })),
++  }));
++  const inner = new Map<string, typeof saved>();
++  for (const link of saved)
++    if (link.parent !== undefined)
++      inner.set(link.parent, [...(inner.get(link.parent) ?? []), link]);
++  const read = (link: (typeof saved)[number], outer: readonly string[]): SplitLink[] => {
++    const path = [...outer, link.groupId];
++    const { members } = link;
++    const places = new Map(link.order?.map((unit, index) => [listedKey(unit), index]));
++    const placeOf = (unit: string) => places.get(unit) ?? places.size;
++    const groups = new Map(
++      (inner.get(link.groupId) ?? []).map((each) => [
++        splitGroupUnit(each.groupId),
++        read(each, path),
++      ]),
++    );
+     const placed = new Set<number>();
+-    return {
+-      ...link,
+-      // Threads side by side list together at the place of their first, in the order of their panels.
+-      members: members
+-        .toSorted((a, b) => placeOf(a) - placeOf(b))
+-        .flatMap((member) => {
+-          if (member.set === null) return [member];
+-          if (placed.has(member.set)) return [];
+-          placed.add(member.set);
+-          return members.filter(({ set }) => set === member.set);
++    // Threads side by side list together at the place of their first, in the order of their panels.
++    const units = [...members.map(({ key }) => key), ...groups.keys()]
++      .toSorted((a, b) => placeOf(a) - placeOf(b))
++      .flatMap((unit) => {
++        const set = members.find(({ key }) => key === unit)?.set ?? null;
++        if (set === null) return [unit];
++        if (placed.has(set)) return [];
++        placed.add(set);
++        return members.flatMap((member) => (member.set === set ? [member.key] : []));
++      });
++    return [
++      {
++        ...link,
++        path,
++        units,
++        rows: units.flatMap((unit) => {
++          const own = groups.get(unit)?.[0];
++          return own ? linkRows(own) : [unit];
+         }),
+-    };
+-  });
++        members: units.flatMap((unit) => members.find(({ key }) => key === unit) ?? []),
++      },
++      ...[...groups.values()].flat(),
++    ];
++  };
++  return saved.flatMap((link) => (link.parent === undefined ? read(link, []) : []));
+ }
+ 
+ /** The rows after the active row's block takes the place of the block of `over`. */
+@@ -66,14 +124,31 @@ export function moveSplitBlock<T>(
+   return rest.toSpliced(at, 0, ...rows.filter((row) => blockOf(row) === block));
+ }
+ 
+-/** The keys of a box once a drag of `key` ends over `over`. Null when that changes nothing. */
++/** The part of `groupId`'s box a row belongs to: its own block, or the inner group it is in. */
++export function splitUnitOf(row: SplitRowLink | undefined, groupId: string): string | undefined {
++  if (!row) return undefined;
++  if (row.groupId === groupId) return row.block[0];
++  const at = row.path.indexOf(groupId);
++  return at < 0 ? undefined : splitGroupUnit(row.path[at + 1]!);
++}
++
++/** What a box lists once a drag of `key` ends over `over`. Null when that changes nothing. */
+ export function sortSplitBox(
+   rows: ReadonlyMap<string, SplitRowLink>,
+   key: string,
+   over: string,
+ ): readonly string[] | null {
+-  const box = rows.get(key)?.box;
+-  return box ? moveSplitBlock(box, (row) => rows.get(row)?.block, key, over) : null;
++  const own = rows.get(key);
++  if (!own) return null;
++  const unitOf = (row: string) => splitUnitOf(rows.get(row), own.groupId);
++  const sorted = moveSplitBlock(own.box, unitOf, key, over);
++  return (
++    sorted && [
++      ...new Set(
++        sorted.map((row) => (rows.get(row)?.groupId === own.groupId ? row : unitOf(row)!)),
++      ),
++    ]
++  );
+ }
+ 
+ /** Moves each group's threads up to its first one in the list, in the group's order. */
+@@ -85,7 +160,7 @@ export function clusterSplitLinks<T>(
+   if (links.length === 0) return items;
+   const itemByKey = new Map(items.map((item) => [keyOf(item), item]));
+   const linkByKey = new Map(
+-    links.flatMap((link) => link.members.map(({ key }) => [key, link] as const)),
++    links.filter(isRoot).flatMap((link) => linkRows(link).map((key) => [key, link] as const)),
+   );
+   const placed = new Set<SplitLink>();
+   return items.flatMap((item) => {
+@@ -94,7 +169,7 @@ export function clusterSplitLinks<T>(
+     if (!link) return [item];
+     if (placed.has(link)) return [];
+     placed.add(link);
+-    return link.members.flatMap((member) => itemByKey.get(member.key) ?? []);
++    return linkRows(link).flatMap((row) => itemByKey.get(row) ?? []);
+   });
+ }
+ 
+@@ -108,8 +183,10 @@ export function sectionSplitLinks<T>(
+   const pinnedKeys = new Set(pinned.map(keyOf));
+   const lifted = new Set<string | null>(
+     links
+-      .filter((link) => link.members.some(({ key }) => pinnedKeys.has(key)))
+-      .flatMap((link) => link.members.map(({ key }) => key)),
++      .filter(isRoot)
++      .map(linkRows)
++      .filter((rows) => rows.some((key) => pinnedKeys.has(key)))
++      .flat(),
+   );
+   const isLifted = (item: T) => lifted.has(keyOf(item));
+   return {
+@@ -147,89 +224,158 @@ export function splitPanels(links: readonly SplitLink[]): ReadonlyMap<string, Sp
+   );
+ }
+ 
+-/** Every set of a group's panels, each cell in the color of the thread it shows. */
++/** Every set of panels in a group and the groups inside it, each cell in its thread's color. */
+ export function splitPictures(
+   links: readonly SplitLink[],
+   groupId: string,
+ ): readonly SplitPicture[] {
+-  const link = links.find((each) => each.groupId === groupId);
+-  if (!link) return [];
+-  return link.sets.map((cells, set) => ({
+-    cells,
+-    colors: cells.map((_, cell) => {
+-      const member = link.members.find((each) => each.set === set && each.cell === cell);
+-      return member && splitColorCss(member.color);
+-    }),
+-  }));
++  return links
++    .filter((link) => linkPath(link).includes(groupId))
++    .flatMap((link) =>
++      link.sets.map((cells, set) => ({
++        cells,
++        colors: cells.map((_, cell) => {
++          const member = link.members.find((each) => each.set === set && each.cell === cell);
++          return member && splitColorCss(member.color);
++        }),
++      })),
++    );
+ }
+ 
+ const rowPosition = (above: boolean, below: boolean): SplitRowPosition =>
+   above ? (below ? "middle" : "last") : below ? "first" : "only";
+ 
+-/** How each listed thread of a group draws. A run of neighbours in one section shares one box. */
++/**
++ * How each listed thread of a group draws. A run of neighbours in one section shares one box, and a
++ * `collapsed` group takes one line. A lone thread has no box unless groups are nested there.
++ */
+ export function splitRowLinks(
+   sections: ReadonlyArray<ReadonlyArray<string | null>>,
+   links: readonly SplitLink[],
++  collapsed: readonly string[] = [],
+ ): ReadonlyMap<string, SplitRowLink> {
+-  const linkByKey = new Map(
+-    links.flatMap((link) => link.members.map((member) => [member.key, { link, member }] as const)),
+-  );
+   const rows = new Map<string, SplitRowLink>();
+   if (links.length === 0) return rows;
++  const ownByKey = new Map(
++    links.flatMap((link) =>
++      link.members.map((member) => [member.key, { path: linkPath(link), member }] as const),
++    ),
++  );
+   for (const keys of sections) {
+-    let box: string[] = [];
++    const own = keys.map((key) => (key === null ? undefined : ownByKey.get(key)));
++    const boxOf = (index: number, groupId: string) => {
++      const inside = (at: number) => own[at]?.path.includes(groupId) === true;
++      let from = index;
++      let to = index;
++      while (inside(from - 1)) from -= 1;
++      while (inside(to + 1)) to += 1;
++      return keys.slice(from, to + 1) as string[];
++    };
++    const boxes = new Map<string, readonly string[]>();
++    const listed = own.flatMap((each, index) => {
++      if (!each) return [];
++      for (const groupId of each.path) {
++        const first = `${groupId} ${keys[index]}`;
++        if (!boxes.has(first)) {
++          const box = boxOf(index, groupId);
++          for (const key of box) boxes.set(`${groupId} ${key}`, box);
++        }
++      }
++      const key = keys[index]!;
++      const box = (groupId: string) => boxes.get(`${groupId} ${key}`)!;
++      const isBoxed = each.path.length > 1 || box(each.path[0]!).length > 1;
++      const collapsedIn = isBoxed ? each.path.find((id) => collapsed.includes(id)) : undefined;
++      const hidden = collapsedIn !== undefined && box(collapsedIn)[0] !== key;
++      return [{ ...each, key, index, box, collapsedIn, hidden }];
++    });
++    // Neighbours as drawn: a collapsed group is one of them.
++    const drawn = keys.filter((key) => !listed.some((each) => each.key === key && each.hidden));
++    const listedByKey = new Map(listed.map((each) => [each.key, each]));
+     let block: string[] = [];
+-    for (const [index, key] of keys.entries()) {
+-      const own = key === null ? undefined : linkByKey.get(key);
+-      if (key === null || !own) continue;
+-      const joins = (other: string | null | undefined) =>
+-        other != null && linkByKey.get(other)?.link === own.link;
+-      const above = joins(keys[index - 1]);
+-      const below = joins(keys[index + 1]);
+-      const { set } = own.member;
+-      const joinsPanel = (other: string | null | undefined) =>
+-        set !== null && joins(other) && linkByKey.get(other!)?.member.set === set;
+-      if (!above) box = [];
+-      if (!joinsPanel(keys[index - 1])) block = [];
+-      box.push(key);
++    for (const { key, path, member, index, box, collapsedIn, hidden } of listed) {
++      const groupId = path.at(-1)!;
++      const { set } = member;
++      const joinsPanel = (at: number) =>
++        set !== null && own[at]?.path.at(-1) === groupId && own[at].member.set === set;
++      if (!joinsPanel(index - 1)) block = [];
+       block.push(key);
++      const at = drawn.indexOf(key);
++      const near = (other: number) => {
++        const neighbour = drawn[other];
++        return neighbour == null ? undefined : listedByKey.get(neighbour)?.path;
++      };
++      const above = near(at - 1);
++      const below = near(at + 1);
++      const last = collapsedIn === undefined ? path.length : path.indexOf(collapsedIn) + 1;
+       rows.set(key, {
+-        groupId: own.link.groupId,
+-        box,
++        groupId,
++        path,
++        levels: hidden
++          ? []
++          : path.slice(0, last).map((id) => ({
++              groupId: id,
++              position: rowPosition(above?.includes(id) === true, below?.includes(id) === true),
++              count: box(id).length,
++              shown: links.some((link) => link.shown && linkPath(link).includes(id)),
++            })),
++        collapsedIn,
++        hidden,
++        box: box(groupId),
+         block,
+-        color: splitColorCss(own.member.color),
+-        position: rowPosition(above, below),
++        color: splitColorCss(member.color),
+         panelPosition:
+-          set === null
+-            ? undefined
+-            : rowPosition(joinsPanel(keys[index - 1]), joinsPanel(keys[index + 1])),
+-        shown: own.link.shown,
++          set === null ? undefined : rowPosition(joinsPanel(index - 1), joinsPanel(index + 1)),
+       });
+     }
+   }
+   return rows;
+ }
+ 
+-const SPLIT_ROWS = "[data-split-link], [data-split-block]";
+-/** How far inside a group's box a dragged thread joins it. The edges still sort past the box. */
+-const JOIN_EDGE = 8;
+-
+-/** The boxed row at a point. Rows shift while they sort, so this reads their resting places. */
+-export function splitRowAt(list: HTMLElement, point: { y: number }): string | null {
+-  const bounds = list.getBoundingClientRect();
+-  const scale = list.offsetHeight > 0 ? bounds.height / list.offsetHeight : 1;
+-  const y = (point.y - bounds.top) / scale;
+-  const row = [...list.querySelectorAll<HTMLElement>(SPLIT_ROWS)].find((item) => {
+-    const place = item.dataset.splitBlock ? "only" : item.dataset.splitLink;
+-    const top = item.offsetTop + (place === "first" || place === "only" ? JOIN_EDGE : 0);
+-    const edge = place === "last" || place === "only" ? JOIN_EDGE : 0;
+-    return y >= top && y < item.offsetTop + item.offsetHeight - edge;
+-  });
+-  return row?.dataset.threadItem ?? null;
++/** Whether a row's group draws a box with a header around it. */
++export const isSplitBoxed = (link: SplitRowLink) =>
++  link.path.length > 1 || link.box.length > 1 || link.collapsedIn !== undefined;
++
++/** A header's height in rem, and the space above one that is inside another group's box. */
++export const SPLIT_HEADER_REM = 1.75;
++export const SPLIT_INNER_GAP_REM = 0.1875;
++const ROW_PAD_REM = 0.125;
++const INNER_END_REM = 0.25;
++
++export interface SplitRowFrame {
++  /** The boxes that start at this row, each with the distance of its header from the row's top. */
++  readonly headers: ReadonlyArray<SplitRowLevel & { readonly level: number; readonly top: number }>;
++  /** The inner boxes. Without `top` or `bottom` a box goes on past the row on that side. */
++  readonly frames: ReadonlyArray<
++    SplitRowLevel & {
++      readonly level: number;
++      readonly top: number | undefined;
++      readonly bottom: number | undefined;
++    }
++  >;
++  /** All in rem: what the headers and the ends of inner boxes add around the row. */
++  readonly above: number;
++  readonly below: number;
+ }
+ 
+-/** Highlights the boxed rows a dragged thread would join. */
+-export function markSplitRows(list: HTMLElement | null, isTarget: (row: string) => boolean) {
+-  for (const item of list?.querySelectorAll<HTMLElement>(SPLIT_ROWS) ?? [])
+-    item.toggleAttribute("data-split-over", isTarget(item.dataset.threadItem ?? ""));
++const starts = (position: SplitRowPosition) => position === "first" || position === "only";
++const ends = (position: SplitRowPosition) => position === "last" || position === "only";
++
++/** Where the headers and inner boxes of a row go. The row itself draws the outermost box. */
++export function splitRowFrame(levels: readonly SplitRowLevel[]): SplitRowFrame {
++  let above = 0;
++  const headers = levels.flatMap((each, level) => {
++    if (!starts(each.position)) return [];
++    if (level > 0) above += SPLIT_INNER_GAP_REM;
++    const top = ROW_PAD_REM + above;
++    above += SPLIT_HEADER_REM;
++    return [{ ...each, level, top }];
++  });
++  let below = 0;
++  const frames = levels.slice(1).map((each, index) => {
++    const bottom = ends(each.position) ? ROW_PAD_REM + below : undefined;
++    if (bottom !== undefined) below += INNER_END_REM;
++    const top = headers.find(({ groupId }) => groupId === each.groupId)?.top;
++    return { ...each, level: index + 1, top, bottom };
++  });
++  return { headers, frames, above, below };
+ }
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index 0a10664ccab..2f2358041ed 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -8,6 +8,7 @@ export type ThreadActionMenuId =
+   | "find"
+   | "open-to-side"
+   | "split-detach"
++  | "split-nest"
+   | "collapse"
+   | "expand"
+   | "popout"
+@@ -162,6 +163,8 @@ export type SidebarThreadMenuState = Omit<
+   readonly canOpenToSide?: boolean;
+   /** The thread is linked with others in a split group. */
+   readonly canSplitDetach?: boolean;
++  /** A new group can be made inside that one. */
++  readonly canSplitNest?: boolean;
+   /** Whether the row takes one line. Unset where rows cannot be collapsed. */
+   readonly collapsed?: boolean | undefined;
+ };
+@@ -483,6 +486,9 @@ export function buildSidebarThreadMenuItems(
+       ...(state.canSplitDetach
+         ? [{ id: "split-detach" as const, label: resolve(msg("Ungroup")) }]
+         : []),
++      ...(state.canSplitNest
++        ? [{ id: "split-nest" as const, label: resolve(msg("New group inside this one…")) }]
++        : []),
+       ...(state.collapsed === undefined
+         ? []
+         : [
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index b4ee685ac9c..29e8103cf79 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -2948,6 +2948,21 @@ code {
+ 
+ /* Split panels: each has its own color on the message box outline, the send button and the bar on
+    top. The same color marks the thread in the sidebar. */
++/* A group being dragged by its name, and the line where it goes. */
++[data-split-dragged] {
++  opacity: 0.4;
++}
++[data-split-dragging] > li {
++  pointer-events: none;
++}
++[data-split-drop-line] {
++  position: fixed;
++  z-index: 60;
++  height: 2px;
++  border-radius: 1px;
++  background: var(--primary);
++  pointer-events: none;
++}
+ [data-split-tint] {
+   --split-line: color-mix(in oklch, var(--split-color), black 22%);
+ }
+diff --git a/apps/web/src/splitGroupSync.test.ts b/apps/web/src/splitGroupSync.test.ts
+index c644828ec99..8a6f5097e7a 100644
+--- a/apps/web/src/splitGroupSync.test.ts
++++ b/apps/web/src/splitGroupSync.test.ts
+@@ -2,12 +2,14 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+ import { describe, expect, it } from "vite-plus/test";
+ 
+ import {
++  splitGroupLabels,
+   splitThreadIds,
+   type SplitGroupSent,
+   type SplitSyncMarks,
+   type SyncedThread,
+   syncSplitGroups,
+ } from "./splitGroupSync";
++import { nestSplitGroup, splitParents, type SplitNesting } from "./splitNesting";
+ import {
+   closeSplitPane,
+   emptySplitLayout,
+@@ -48,7 +50,13 @@ const shape = (groups: readonly SplitLayout[]) =>
+ 
+ /** An app and its server: `sync` runs until neither changes. */
+ function world(threads: SyncedThread[], groups: readonly SplitLayout[] = []) {
+-  const state = { threads, groups, marks: {} as SplitSyncMarks, sent: 0 };
++  const state = {
++    threads,
++    groups,
++    marks: {} as SplitSyncMarks,
++    nesting: {} as SplitNesting,
++    sent: 0,
++  };
+   const waiting = new Map<string, SplitGroupSent>();
+   const ungrouped = new Set<string>();
+   return {
+@@ -65,6 +73,7 @@ function world(threads: SyncedThread[], groups: readonly SplitLayout[] = []) {
+         });
+         state.groups = next.groups;
+         state.marks = next.marks;
++        state.nesting = next.nesting;
+         state.sent += next.pushes.length;
+         for (const push of next.pushes) {
+           const to = push.group?.id ?? "";
+@@ -253,4 +262,77 @@ describe("split groups on the servers", () => {
+     const ids = splitThreadIds(groups, (own) => (own === key("c") ? "" : `${id}--p3`));
+     expect([...ids.values()]).toEqual([`${id}--p3`, `${id}--p3`, `${id}--p3`]);
+   });
++
++  it("sends a group that moved into another one, with its panels, and back out", () => {
++    const app = world([
++      thread("a", "top"),
++      thread("b", "top"),
++      thread("c", "low--p1"),
++      thread("d", "low--p1"),
++      thread("e", "low"),
++    ]);
++    app.sync();
++    const before = shape(app.state.groups);
++    const { sent } = app.state;
++    app.state.nesting = nestSplitGroup(app.state.nesting, "low", "top");
++    app.sync();
++    expect(app.serverIds()).toMatchObject({
++      a: "top",
++      c: "low--in-top--p1",
++      d: "low--in-top--p1",
++      e: "low--in-top",
++    });
++    expect(app.state.threads[4]!.group!.name).toBe("Team › Team");
++    expect(app.state.sent - sent).toBe(3);
++    expect(shape(app.state.groups)).toEqual(before);
++
++    app.state.nesting = nestSplitGroup(app.state.nesting, "low", null);
++    app.sync();
++    expect(app.serverIds()).toMatchObject({ c: "low--p1", d: "low--p1", e: "low" });
++    expect(app.state.threads[4]!.group!.name).toBe("Team");
++    expect(shape(app.state.groups)).toEqual(before);
++  });
++
++  it("follows groups another app or an agent nests, one thread at a time", () => {
++    const app = world([
++      thread("a", "top"),
++      thread("b", "top"),
++      thread("c", "low--p1"),
++      thread("d", "low--p1"),
++    ]);
++    app.sync();
++    const before = shape(app.state.groups);
++    const { sent } = app.state;
++    app.server("c", "low--in-top--p1");
++    app.sync();
++    app.server("d", "low--in-top--p1");
++    app.sync();
++    expect([...splitParents(app.state.nesting, ["top", "low"])]).toEqual([["low", "top"]]);
++    expect(shape(app.state.groups)).toEqual(before);
++    expect(app.serverIds()).toMatchObject({ c: "low--in-top--p1", d: "low--in-top--p1" });
++    expect(app.state.sent - sent).toBeLessThanOrEqual(1);
++    app.server("c", "low--p1");
++    app.server("d", "low--p1");
++    app.sync();
++    expect(splitParents(app.state.nesting, ["top", "low"]).size).toBe(0);
++  });
++
++  it("keeps an inner group with one thread, and an outer one without any", () => {
++    const app = world([thread("a", "low--in-top"), thread("b", "side--in-top"), thread("x")]);
++    app.state.threads = app.state.threads.map((own) =>
++      own.group ? { ...own, group: { ...own.group, name: `Big › ${own.title}` } } : own,
++    );
++    app.sync();
++    expect(shape(app.state.groups).map(({ id, all }) => [id, all])).toEqual([
++      ["low", ["a"]],
++      ["side", ["b"]],
++    ]);
++    const labels = splitGroupLabels(app.state.threads, app.state.nesting);
++    expect(["top", "low", "side"].map((id) => labels.get(id)?.name)).toEqual([
++      "Big",
++      "Title a",
++      "Title b",
++    ]);
++    expect(app.state.sent).toBe(0);
++  });
+ });
+diff --git a/apps/web/src/splitGroupSync.ts b/apps/web/src/splitGroupSync.ts
+index 1d76bf32e65..6d6f3bbd9d3 100644
+--- a/apps/web/src/splitGroupSync.ts
++++ b/apps/web/src/splitGroupSync.ts
+@@ -3,10 +3,19 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
+ import { threadGroupName } from "@t3tools/client-runtime/state/thread-groups";
+ import type { ThreadGroup } from "@t3tools/contracts";
+ 
++import {
++  NO_NESTING,
++  nestSplitGroup,
++  resolveSplitGroup,
++  type SplitNesting,
++  splitParentRef,
++  splitParents,
++} from "./splitNesting";
+ import {
+   addSplitMember,
+   closeSplitPane,
+   emptySplitLayout,
++  isSplitGroup,
+   joinSplitGroup,
+   MAX_SPLIT_PANES,
+   openSplitPane,
+@@ -23,20 +32,68 @@ import {
+ import type { ThreadRouteTarget } from "./threadRoutes";
+ 
+ /**
+- * A split group is a T3 thread group. Threads side by side share an id that ends in `--p1`, `--p2`
+- * and so on, so an agent sets both the group and its panels with T3's own group tool, and T3's
+- * stock clients show each set as a group.
++ * A split group is a T3 thread group. A group inside another one has an id that goes on with
++ * `--in-` and the outer group's id. Threads side by side share an id that ends in `--p1`, `--p2`
++ * and so on. So an agent sets groups and panels with T3's own group tool, and T3's stock clients
++ * show each set as a group.
+  */
+ const SET_ID = /^(.+)--p([1-9]\d?)$/;
++const INNER_ID = /^(.+?)--in-(.+)$/;
+ const SET_NAME = / · panes \d+$/;
++const OUTER_MARK = " › ";
++const MAX_NAME = 68;
++
++interface SplitGroupId {
++  readonly groupId: string;
++  /** The group around it, as `splitParentRef` names it. */
++  readonly parent: string | null;
++  readonly set: number | null;
++}
+ 
+-export function parseSplitGroupId(id: string): { groupId: string; set: number | null } {
++export function parseSplitGroupId(id: string): SplitGroupId {
+   const match = SET_ID.exec(id);
+-  return match ? { groupId: match[1]!, set: Number(match[2]) } : { groupId: id, set: null };
++  const set = match ? Number(match[2]) : null;
++  const whole = match?.[1] ?? id;
++  const inner = INNER_ID.exec(whole);
++  return inner
++    ? { groupId: inner[1]!, parent: inner[2]!, set }
++    : { groupId: whole, parent: null, set };
++}
++
++const splitGroupThreadId = ({ groupId, parent, set }: SplitGroupId) =>
++  `${groupId}${parent === null ? "" : `--in-${parent}`}${set === null ? "" : `--p${set}`}`;
++
++/** A group's own name, and what the group around it was called when it was named. */
++function readGroupName(group: ThreadGroup): { readonly name: string; readonly outer?: string } {
++  const name = group.name.replace(SET_NAME, "");
++  const at = parseSplitGroupId(group.id).parent === null ? -1 : name.lastIndexOf(OUTER_MARK);
++  return at < 0
++    ? { name }
++    : { name: name.slice(at + OUTER_MARK.length).trim() || name, outer: name.slice(0, at).trim() };
+ }
+ 
+-const splitGroupThreadId = (groupId: string, set: number | null) =>
+-  set === null ? groupId : `${groupId}--p${set}`;
++/** The name for T3's list, where a group inside another one starts with that one's name. */
++function writeGroupName(name: string, outer: string | undefined): string {
++  if (outer === undefined) return name;
++  const own = name.slice(0, 45).trim();
++  const room = MAX_NAME - own.length - OUTER_MARK.length;
++  return `${outer.slice(0, room).trim()}${OUTER_MARK}${own}`;
++}
++
++/** A new T3 group inside a split group. Null when that group's id leaves no room to say so. */
++export function innerThreadGroup(
++  id: string,
++  name: string,
++  outer: { readonly groupId: string; readonly name: string },
++): ThreadGroup | null {
++  const parent = splitParentRef(id, outer.groupId);
++  return parent === null
++    ? null
++    : {
++        id: splitGroupThreadId({ groupId: id, parent, set: null }),
++        name: writeGroupName(name, outer.name),
++      };
++}
+ 
+ export interface SyncedThread {
+   readonly key: string;
+@@ -74,9 +131,10 @@ function withoutLaunchedSet(thread: SyncedThread, now: number): SyncedThread {
+   const { group } = thread;
+   if (!group || !SET_NAME.test(group.name) || now - Date.parse(thread.createdAt) > LAUNCH_MS)
+     return thread;
+-  const { groupId, set } = parseSplitGroupId(group.id);
+-  if (set === null) return thread;
+-  return { ...thread, group: { ...group, id: groupId, name: group.name.replace(SET_NAME, "") } };
++  const own = parseSplitGroupId(group.id);
++  if (own.set === null) return thread;
++  const id = splitGroupThreadId({ ...own, set: null });
++  return { ...thread, group: { ...group, id, name: group.name.replace(SET_NAME, "") } };
+ }
+ 
+ const NO_MARK = { server: "", local: "" };
+@@ -88,15 +146,22 @@ const serverKeys = (set: Pick<SplitSet, "panes">) =>
+ export function splitThreadIds(
+   groups: readonly SplitLayout[],
+   idOf: (key: string) => string,
++  nesting: SplitNesting = NO_NESTING,
+ ): ReadonlyMap<string, string> {
+   const ids = new Map<string, string>();
++  const parents = splitParents(
++    nesting,
++    groups.map((group) => group.groupId!),
++  );
+   for (const group of groups) {
+     const groupId = group.groupId!;
+     const keys = splitMembers(group).flatMap(({ target }) =>
+       target.kind === "server" ? [splitTargetKey(target)] : [],
+     );
+-    if (keys.length < 2) continue;
+-    for (const key of keys) ids.set(key, groupId);
++    if (keys.length < 2 && !(group.kept && keys.length > 0)) continue;
++    const outer = parents.get(groupId);
++    const parent = outer === undefined ? null : splitParentRef(groupId, outer);
++    for (const key of keys) ids.set(key, splitGroupThreadId({ groupId, parent, set: null }));
+     const sets = [splitSetOf(group), ...(group.sets ?? [])]
+       .map(serverKeys)
+       .filter((panes) => panes.length > 1);
+@@ -119,7 +184,7 @@ export function splitThreadIds(
+         while (used.has(set)) set += 1;
+         used.add(set);
+       }
+-      for (const key of panes) ids.set(key, splitGroupThreadId(groupId, set));
++      for (const key of panes) ids.set(key, splitGroupThreadId({ groupId, parent, set }));
+     });
+   }
+   return ids;
+@@ -162,6 +227,7 @@ function placeThread(
+   thread: SyncedThread,
+   threads: ReadonlyMap<string, SyncedThread>,
+   idOf: (key: string) => string,
++  isNested: (groupId: string) => boolean,
+ ): readonly SplitLayout[] {
+   const { key } = thread;
+   const id = thread.group?.id ?? "";
+@@ -170,7 +236,7 @@ function placeThread(
+     if (group.groupId === groupId) return [standAlone(group, key)];
+     if (!splitMembers(group).some(({ target }) => splitTargetKey(target) === key)) return [group];
+     const rest = removeSplitMember(group, key);
+-    return splitMembers(rest).length > 1 ? [rest] : [];
++    return isSplitGroup(rest) ? [rest] : [];
+   });
+   if (id === "") return left;
+   const mates = [...threads.values()].filter(
+@@ -178,39 +244,61 @@ function placeThread(
+   );
+   const colors = splitColorsOf(left);
+   const saved = left.find((group) => group.groupId === groupId);
+-  let next: SplitLayout = saved ?? { ...emptySplitLayout, groupId };
++  let next: SplitLayout = saved ?? {
++    ...emptySplitLayout,
++    groupId,
++    ...(isNested(groupId) ? { kept: true as const } : {}),
++  };
+   if (!saved) for (const mate of mates) next = addSplitMember(next, mate.target, colors);
+   next = addSplitMember(next, thread.target, colors);
+-  if (splitMembers(next).length < 2) return left;
++  if (!isSplitGroup(next)) return left;
+   const members = new Set(splitMembers(next).map(({ target }) => splitTargetKey(target)));
+   const mate =
+     set === null
+       ? undefined
+-      : mates.find((other) => idOf(other.key) === id && members.has(other.key));
++      : mates.find(
++          (other) => parseSplitGroupId(idOf(other.key)).set === set && members.has(other.key),
++        );
+   if (mate) next = sitBeside(next, mate, thread);
+   return saved ? left.map((group) => (group === saved ? next : group)) : [...left, next];
+ }
+ 
+-/** One name for every thread of a group, from the server or else from its first thread. */
++/**
++ * One name for every group, from the server or else from its first thread. A group that only holds
++ * others is called what `nesting` or a group inside it says.
++ */
+ export function splitGroupLabels(
+   threads: Iterable<SyncedThread>,
++  nesting: SplitNesting = NO_NESTING,
+ ): ReadonlyMap<string, Pick<ThreadGroup, "name" | "icon">> {
+   const labels = new Map<string, { name: string; icon?: ThreadGroup["icon"]; whole: boolean }>();
++  const outerNames = new Map<string, string>();
+   for (const { group } of threads) {
+     if (!group) continue;
+-    const { groupId, set } = parseSplitGroupId(group.id);
++    const { groupId, parent, set } = parseSplitGroupId(group.id);
+     const known = labels.get(groupId);
+     const whole = set === null;
+     const icon = known?.icon ?? group.icon;
++    const { name, outer } = readGroupName(group);
++    if (parent !== null && outer) outerNames.set(parent, outer);
+     labels.set(groupId, {
+-      name: known && (known.whole || !whole) ? known.name : group.name.replace(SET_NAME, ""),
++      name: known && (known.whole || !whole) ? known.name : name,
+       whole: whole || known?.whole === true,
+       ...(icon ? { icon } : {}),
+     });
+   }
+-  return new Map(
++  const own = new Map<string, Pick<ThreadGroup, "name" | "icon">>(
+     [...labels].map(([id, { name, icon }]) => [id, { name, ...(icon ? { icon } : {}) }]),
+   );
++  const holders = new Set(splitParents(nesting, labels.keys()).values());
++  for (const [ref, name] of outerNames)
++    if (![...own.keys()].some((id) => id === resolveSplitGroup(ref, own.keys())))
++      own.set(resolveSplitGroup(ref, holders), { name });
++  for (const id of holders) {
++    const name = labels.has(id) ? undefined : nesting[id]?.name;
++    if (name !== undefined) own.set(id, { name });
++  }
++  return own;
+ }
+ 
+ /**
+@@ -226,8 +314,10 @@ export function syncSplitGroups(input: {
+   /** Threads that were in no group a while after their start: somebody gave them any later one. */
+   readonly ungrouped: ReadonlySet<string>;
+   readonly now: number;
++  readonly nesting?: SplitNesting;
+ }): {
+   readonly groups: readonly SplitLayout[];
++  readonly nesting: SplitNesting;
+   readonly marks: SplitSyncMarks;
+   readonly pushes: readonly SplitGroupPush[];
+ } {
+@@ -245,7 +335,8 @@ export function syncSplitGroups(input: {
+     const id = group?.id ?? "";
+     return sent !== undefined && sent.to !== id && sent.from.includes(id);
+   };
+-  const localIds = splitThreadIds(input.groups, (key) => markOf(key).server);
++  const before = input.nesting ?? NO_NESTING;
++  const localIds = splitThreadIds(input.groups, (key) => markOf(key).server, before);
+   const arrived: SyncedThread[] = [];
+   const pushed = new Set<string>();
+   for (const thread of current) {
+@@ -263,12 +354,45 @@ export function syncSplitGroups(input: {
+   };
+   // A thread that changed here is about to leave the group its server still shows.
+   const placeOf = (key: string) => (pushed.has(key) ? (localIds.get(key) ?? "") : serverId(key));
++  const groupIds = input.groups.map((group) => group.groupId!);
++  const nesting = arrived.reduce((all, { key, group }) => {
++    const { groupId, parent } = parseSplitGroupId(group?.id ?? "");
++    if (parent !== null)
++      return nestSplitGroup(
++        all,
++        groupId,
++        resolveSplitGroup(parent, [
++          ...groupIds,
++          ...Object.keys(all),
++          ...current.flatMap((thread) =>
++            thread.group ? [parseSplitGroupId(thread.group.id).groupId] : [],
++          ),
++        ]),
++      );
++    // Somebody took the whole group out. A thread that only just joined says nothing about it.
++    const mark = parseSplitGroupId(markOf(key).server);
++    return mark.parent !== null && mark.groupId === groupId
++      ? nestSplitGroup(all, groupId, null)
++      : all;
++  }, before);
++  const parents = splitParents(nesting, groupIds);
++  const nested = new Set([...parents.keys(), ...parents.values()]);
+   const settled = arrived.reduce<readonly SplitLayout[]>(
+-    (groups, thread) => placeThread(groups, thread, threads, placeOf),
+-    input.groups,
++    (groups, thread) => {
++      const from = parseSplitGroupId(markOf(thread.key).server);
++      const to = parseSplitGroupId(thread.group?.id ?? "");
++      // Its group moved, and the thread kept its place in it.
++      if (to.groupId !== "" && from.groupId === to.groupId && from.set === to.set) return groups;
++      return placeThread(groups, thread, threads, placeOf, (groupId) => nested.has(groupId));
++    },
++    nesting === before
++      ? input.groups
++      : input.groups.map((group) =>
++          nested.has(group.groupId!) && !group.kept ? { ...group, kept: true } : group,
++        ),
+   );
+-  const ids = splitThreadIds(settled, serverId);
+-  const labels = splitGroupLabels(current);
++  const ids = splitThreadIds(settled, serverId, nesting);
++  const labels = splitGroupLabels(current, nesting);
+   const made = new Map<string, string>();
+   const nameOf = (groupId: string) => {
+     const known = labels.get(groupId)?.name ?? made.get(groupId);
+@@ -289,8 +413,10 @@ export function syncSplitGroups(input: {
+     const from = thread.group?.id ?? "";
+     let server = serverId(key);
+     if (pushed.has(key) && !isArrival.has(key) && id !== server) {
+-      const { groupId, set } = parseSplitGroupId(id);
++      const { groupId, parent, set } = parseSplitGroupId(id);
+       const icon = labels.get(groupId)?.icon;
++      const outer = parent === null ? undefined : parents.get(groupId);
++      const name = writeGroupName(nameOf(groupId), outer === undefined ? undefined : nameOf(outer));
+       pushes.push({
+         thread,
+         group:
+@@ -298,10 +424,7 @@ export function syncSplitGroups(input: {
+             ? null
+             : {
+                 id,
+-                name:
+-                  set === null
+-                    ? nameOf(groupId)
+-                    : `${nameOf(groupId).slice(0, 68).trim()} · panes ${set}`,
++                name: set === null ? name : `${name.slice(0, MAX_NAME).trim()} · panes ${set}`,
+                 ...(icon ? { icon } : {}),
+               },
+       });
+@@ -312,7 +435,7 @@ export function syncSplitGroups(input: {
+     if (server === "" && id === "" && from === "") delete marks[key];
+     else marks[key] = { server, local: id };
+   }
+-  return { groups: settled, marks, pushes };
++  return { groups: settled, nesting, marks, pushes };
+ }
+ 
+ const bare = new WeakMap<EnvironmentThreadShell, EnvironmentThreadShell>();
+diff --git a/apps/web/src/splitNesting.test.ts b/apps/web/src/splitNesting.test.ts
+new file mode 100644
+index 00000000000..a12627d04e6
+--- /dev/null
++++ b/apps/web/src/splitNesting.test.ts
+@@ -0,0 +1,44 @@
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  nestSplitGroup,
++  pruneSplitNesting,
++  splitParentRef,
++  splitParents,
++  type SplitNesting,
++} from "./splitNesting";
++
++const uuid = (letter: string) => `${letter.repeat(8)}-1111-4111-8111-111111111111`;
++
++describe("groups inside groups", () => {
++  it("names the outer group within T3's limit for ids", () => {
++    expect(splitParentRef("api", "login")).toBe("login");
++    const ref = splitParentRef(uuid("a"), uuid("b"))!;
++    expect(ref).toBe("bbbbbbbb-111");
++    expect(`${uuid("a")}--in-${ref}--p12`.length).toBeLessThanOrEqual(64);
++    expect(splitParentRef("x".repeat(52), "login")).toBeNull();
++    expect([...splitParents({ a: { parent: ref } }, ["a", uuid("b")])]).toEqual([["a", uuid("b")]]);
++  });
++
++  it("never puts a group inside itself", () => {
++    const nesting = nestSplitGroup(nestSplitGroup({}, "b", "a"), "c", "b");
++    expect(nestSplitGroup(nesting, "a", "c")).toBe(nesting);
++    expect(nestSplitGroup(nesting, "a", "a")).toBe(nesting);
++    expect([...splitParents({ a: { parent: "b" }, b: { parent: "a" } }, [])]).toHaveLength(1);
++  });
++
++  it("forgets groups that are gone, and keeps one that only holds others", () => {
++    const nesting: SplitNesting = {
++      top: { name: "Top" },
++      b: { parent: "top" },
++      c: { parent: "b", name: "Old" },
++      gone: { parent: "b" },
++    };
++    expect(pruneSplitNesting(nesting, ["c"])).toEqual({
++      top: { name: "Top" },
++      b: { parent: "top" },
++      c: { parent: "b" },
++    });
++    expect(pruneSplitNesting(nesting, ["x"])).toEqual({});
++  });
++});
+diff --git a/apps/web/src/splitNesting.ts b/apps/web/src/splitNesting.ts
+new file mode 100644
+index 00000000000..11e506dd446
+--- /dev/null
++++ b/apps/web/src/splitNesting.ts
+@@ -0,0 +1,105 @@
++import * as Schema from "effect/Schema";
++
++/**
++ * Which split group sits inside which. A group that holds others can have no threads of its own, so
++ * its name is kept here too.
++ */
++export const splitNestingSchema = Schema.Record(
++  Schema.String,
++  Schema.Struct({ parent: Schema.optional(Schema.String), name: Schema.optional(Schema.String) }),
++);
++export type SplitNesting = typeof splitNestingSchema.Type;
++export const NO_NESTING: SplitNesting = {};
++
++const UNIT = "group:";
++/** How a group lists in the saved order of the group around it, among thread keys. */
++export const splitGroupUnit = (groupId: string) => `${UNIT}${groupId}`;
++
++const MAX_ID = 64;
++/** Room for `--in-` and a set's `--p99`. */
++const ID_MARKS = 10;
++const MIN_REF = 4;
++const LONG_REF = 12;
++
++/**
++ * How a group's threads name the group around it in their own group id: whole when T3's limit
++ * leaves room, else its first characters. Null when even those do not fit.
++ */
++export function splitParentRef(groupId: string, parent: string): string | null {
++  const room = MAX_ID - ID_MARKS - groupId.length;
++  if (parent.length <= room) return parent;
++  const ref = parent.slice(0, Math.min(LONG_REF, room)).replace(/-+$/, "");
++  return ref.length < MIN_REF ? null : ref;
++}
++
++/** The known group a ref names, or the ref itself while no such group is known. */
++export function resolveSplitGroup(ref: string, known: Iterable<string>): string {
++  const ids = [...known];
++  return ids.includes(ref) ? ref : (ids.find((id) => id.startsWith(ref)) ?? ref);
++}
++
++const knownGroups = (nesting: SplitNesting, groupIds: Iterable<string>) =>
++  new Set([...groupIds, ...Object.keys(nesting)]);
++
++/** Each nested group with the group around it. A group in a circle of groups counts as not nested. */
++export function splitParents(
++  nesting: SplitNesting,
++  groupIds: Iterable<string>,
++): ReadonlyMap<string, string> {
++  const known = knownGroups(nesting, groupIds);
++  const parents = new Map<string, string>();
++  for (const [id, { parent }] of Object.entries(nesting)) {
++    if (parent === undefined) continue;
++    const around = resolveSplitGroup(
++      parent,
++      [...known].filter((other) => other !== id),
++    );
++    const seen = new Set([id]);
++    let next: string | undefined = around;
++    while (next !== undefined && !seen.has(next)) {
++      seen.add(next);
++      next = parents.get(next);
++    }
++    if (next === undefined) parents.set(id, around);
++  }
++  return parents;
++}
++
++/** Only what still counts: groups with threads, and those that hold such a group. */
++export function pruneSplitNesting(
++  nesting: SplitNesting,
++  groupIds: readonly string[],
++): SplitNesting {
++  const alive = new Set(groupIds);
++  const parents = splitParents(nesting, alive);
++  for (const id of groupIds) {
++    for (let at = parents.get(id); at !== undefined && !alive.has(at); at = parents.get(at))
++      alive.add(at);
++  }
++  const holders = new Set([...parents].flatMap(([id, parent]) => (alive.has(id) ? [parent] : [])));
++  const kept = Object.entries(nesting).flatMap(([id, { name }]) => {
++    if (!alive.has(id)) return [];
++    const parent = parents.get(id);
++    const entry = {
++      ...(parent === undefined ? {} : { parent }),
++      ...(name === undefined || !holders.has(id) ? {} : { name }),
++    };
++    return Object.keys(entry).length > 0 ? [[id, entry] as const] : [];
++  });
++  return Object.fromEntries(kept);
++}
++
++/** Puts a group inside another, or at the top level with null. Unchanged if it would hold itself. */
++export function nestSplitGroup(
++  nesting: SplitNesting,
++  groupId: string,
++  parent: string | null,
++): SplitNesting {
++  if ((nesting[groupId]?.parent ?? null) === parent) return nesting;
++  const { parent: _parent, ...own } = nesting[groupId] ?? {};
++  if (parent === null) return { ...nesting, [groupId]: own };
++  const parents = splitParents(nesting, [groupId, parent]);
++  for (let at: string | undefined = parent; at !== undefined; at = parents.get(at))
++    if (at === groupId) return nesting;
++  return { ...nesting, [parent]: nesting[parent] ?? {}, [groupId]: { ...own, parent } };
++}
+diff --git a/apps/web/src/splitWorkspace.ts b/apps/web/src/splitWorkspace.ts
+index f7a9ea090ab..68c7726ed21 100644
+--- a/apps/web/src/splitWorkspace.ts
++++ b/apps/web/src/splitWorkspace.ts
+@@ -27,6 +27,15 @@ import {
+   splitTreePanes,
+ } from "./splitWorkspaceGeometry";
+ import { pickSplitColor, SPLIT_COLOR_COUNT } from "./splitColors";
++import {
++  NO_NESTING,
++  nestSplitGroup,
++  pruneSplitNesting,
++  splitGroupUnit,
++  splitNestingSchema,
++  type SplitNesting,
++  splitParents,
++} from "./splitNesting";
+ import type { ThreadRouteTarget } from "./threadRoutes";
+ 
+ export function useSplitWorkspacePreference() {
+@@ -62,6 +71,7 @@ export const MAX_SPLIT_PANES = 4;
+ export const SPLIT_WORKSPACE_QUERY = "lg";
+ const storageKey = "t3code:split-workspace:v1";
+ const groupsStorageKey = "t3code:split-workspace-groups:v1";
++const nestingStorageKey = "t3code:split-workspace-nesting:v1";
+ 
+ const targetSchema = Schema.Union([
+   Schema.Struct({
+@@ -99,6 +109,8 @@ const layoutSchema = Schema.Struct({
+   ),
+   /** The group's other sets of two or more panels. The layout's own panels are the set in use. */
+   sets: Schema.optional(Schema.Array(setSchema)),
++  /** The group is inside another one or holds some, so it stays with a single thread. */
++  kept: Schema.optional(Schema.Literal(true)),
+   ...setFields,
+ });
+ export type SplitLayout = typeof layoutSchema.Type;
+@@ -133,6 +145,12 @@ export function splitMembers(layout: SplitLayout): readonly {
+   ];
+ }
+ 
++/** Whether the threads left make a group. */
++export function isSplitGroup(layout: SplitLayout): boolean {
++  const { length } = splitMembers(layout);
++  return length > 1 || (layout.kept === true && length > 0);
++}
++
+ const hasPane = (set: SplitSet, key: string, resolve: Resolve) =>
+   set.panes.some(({ target }) => splitTargetKey(resolve(target)) === key);
+ 
+@@ -203,9 +221,9 @@ export function withSplitGroup(
+   layout: SplitLayout,
+   usedColors: ReadonlySet<number> = new Set(),
+ ): SplitLayout {
+-  if (splitMembers(layout).length < 2) {
++  if (!isSplitGroup(layout)) {
+     if (!layout.closed && layout.panes.every((pane) => pane.color === undefined)) return layout;
+-    const { closed: _closed, sets: _sets, ...rest } = layout;
++    const { closed: _closed, sets: _sets, kept: _kept, ...rest } = layout;
+     return { ...rest, panes: layout.panes.map(({ color: _color, ...pane }) => pane) };
+   }
+   if (layout.groupId !== undefined && layout.panes.every((pane) => pane.color !== undefined))
+@@ -297,6 +315,7 @@ export function restoreSplitLayout(layout: SplitLayout): SplitLayout {
+   return withSets(
+     {
+       ...(layout.groupId === undefined ? {} : { groupId: layout.groupId }),
++      ...(layout.kept ? { kept: layout.kept } : {}),
+       ...(closed?.length ? { closed } : {}),
+       ...shown,
+     },
+@@ -306,6 +325,10 @@ export function restoreSplitLayout(layout: SplitLayout): SplitLayout {
+ 
+ let liveLayout: SplitLayout | undefined;
+ let liveGroups: readonly SplitLayout[] | undefined;
++let liveNesting: SplitNesting | undefined;
++
++export const readSplitNesting = (): SplitNesting =>
++  liveNesting ?? readLocalStorageValue(nestingStorageKey, NO_NESTING, splitNestingSchema);
+ 
+ export function readSplitLayout() {
+   return (
+@@ -320,7 +343,7 @@ export function readSplitGroups(): readonly SplitLayout[] {
+     liveGroups ??
+     readLocalStorageValue(groupsStorageKey, NO_GROUPS, groupsSchema)
+       .map(restoreSplitLayout)
+-      .filter((group) => group.groupId !== undefined && splitMembers(group).length > 1)
++      .filter((group) => group.groupId !== undefined && isSplitGroup(group))
+   );
+ }
+ 
+@@ -402,7 +425,7 @@ export function moveSplitSet(
+   const rest = withSets({ ...left, panes: [], active: null, ...next }, others);
+   return groups.flatMap((group) => {
+     if (group === to) return [withSets(to, [...(to.sets ?? []), moved])];
+-    if (group === from) return splitMembers(rest).length > 1 ? [rest] : [];
++    if (group === from) return isSplitGroup(rest) ? [rest] : [];
+     return [group];
+   });
+ }
+@@ -432,7 +455,7 @@ export function recordSplitGroup(
+ ): readonly SplitLayout[] {
+   if (layout.groupId === undefined) return groups;
+   const members = splitMembers(layout);
+-  const isGroup = members.length > 1;
++  const isGroup = isSplitGroup(layout);
+   const others = groups.flatMap((group) => {
+     if (group.groupId === layout.groupId) return isGroup ? [layout] : [];
+     if (!isGroup) return [group];
+@@ -440,7 +463,7 @@ export function recordSplitGroup(
+       (current, { target }) => removeSplitMember(current, splitTargetKey(target)),
+       group,
+     );
+-    return splitMembers(rest).length > 1 ? [rest] : [];
++    return isSplitGroup(rest) ? [rest] : [];
+   });
+   return !isGroup || others.includes(layout) ? others : [...others, layout];
+ }
+@@ -481,11 +504,13 @@ export function useSplitPaneKeys() {
+ 
+ export interface SplitLink {
+   readonly groupId: string;
++  /** The group around this one. */
++  readonly parent?: string;
+   /** One of the group's threads is on screen. */
+   readonly shown: boolean;
+   /** Where the panels of each set sit side by side. */
+   readonly sets: ReadonlyArray<readonly SplitCell[]>;
+-  /** The thread keys in the order they list. Any other thread lists after them. */
++  /** Its threads and the groups inside it, in the order they list. Any other lists after them. */
+   readonly order?: readonly string[];
+   /** Thread keys, each with its color, the set it has a panel in and which cell of it. */
+   readonly members: ReadonlyArray<{
+@@ -514,25 +539,41 @@ function storeSplitOrder(order: SplitOrder) {
+   }
+ }
+ 
+-/** Saves the order a group's threads list in. Its panels stay where they are. */
++/** Saves the order a group's threads and inner groups list in. Its panels stay where they are. */
+ export function saveSplitOrder(groupId: string, keys: readonly string[]) {
+   storeSplitOrder({ ...readSplitOrder(), [groupId]: keys });
+   for (const listener of layoutListeners) listener();
+ }
+ 
+-/** Every thread keeps its place while the group's sets take turns on screen. New ones go last. */
+-export function orderSplitGroups(groups: readonly SplitLayout[], order: SplitOrder): SplitOrder {
++/**
++ * Every thread and inner group keeps its place while the group's sets take turns on screen. New
++ * ones go last, but an inner group made of threads from here takes the place of its first.
++ */
++export function orderSplitGroups(
++  groups: readonly SplitLayout[],
++  order: SplitOrder,
++  nesting: SplitNesting = NO_NESTING,
++): SplitOrder {
++  const keysOf = new Map(
++    groups.map((group) => [
++      group.groupId!,
++      splitMembers(group).map(({ target }) => splitTargetKey(target)),
++    ]),
++  );
++  const parents = splitParents(nesting, keysOf.keys());
+   return Object.fromEntries(
+-    groups.map((group) => {
+-      const keys = splitMembers(group).map(({ target }) => splitTargetKey(target));
+-      const known = order[group.groupId!] ?? [];
+-      return [
+-        group.groupId!,
+-        [
+-          ...known.filter((key) => keys.includes(key)),
+-          ...keys.filter((key) => !known.includes(key)),
+-        ],
+-      ];
++    [...new Set([...keysOf.keys(), ...parents.values()])].map((groupId) => {
++      const inner = [...parents].flatMap(([id, parent]) => (parent === groupId ? [id] : []));
++      const units = [...(keysOf.get(groupId) ?? []), ...inner.map(splitGroupUnit)];
++      const before = order[groupId] ?? [];
++      const known = before.flatMap((unit) => {
++        if (units.includes(unit)) return [unit];
++        const home = inner.find((id) => keysOf.get(id)?.includes(unit));
++        return home === undefined || before.includes(splitGroupUnit(home))
++          ? []
++          : [splitGroupUnit(home)];
++      });
++      return [groupId, [...new Set([...known, ...units])]];
+     }),
+   );
+ }
+@@ -542,6 +583,7 @@ export function subscribeSplitGroups(listener: () => void) {
+   const adopt = (event: StorageEvent) => {
+     if (event.key === groupsStorageKey) liveGroups = undefined;
+     else if (event.key === orderStorageKey) liveOrder = undefined;
++    else if (event.key === nestingStorageKey) liveNesting = undefined;
+     else return;
+     listener();
+   };
+@@ -579,7 +621,14 @@ export function useSplitLinksSnapshot(): string {
+   return useSyncExternalStore(subscribeSplitGroups, () => {
+     const { panes } = readSplitLayout();
+     const orders = readSplitOrder();
+-    const links: SplitLink[] = readSplitGroups().map((group) => {
++    const groups = readSplitGroups();
++    const ids = new Set(groups.map((group) => group.groupId!));
++    const parents = splitParents(readSplitNesting(), ids);
++    const parentOf = (groupId: string) => {
++      const parent = parents.get(groupId);
++      return parent === undefined ? {} : { parent };
++    };
++    const links: SplitLink[] = groups.map((group) => {
+       const trees = [splitSetOf(group), ...(group.sets ?? [])].flatMap((set) => {
+         const tree = set.panes.length > 1 ? layoutSplitTree(set) : null;
+         return tree ? [{ tree, panes: set.panes }] : [];
+@@ -594,6 +643,7 @@ export function useSplitLinksSnapshot(): string {
+       );
+       return {
+         groupId: group.groupId!,
++        ...parentOf(group.groupId!),
+         order: orders[group.groupId!] ?? [],
+         shown: panes.some((pane) => findSplitMember(group, splitTargetKey(pane.target))),
+         sets: trees.map(({ tree }) => sketchSplitTree(tree)),
+@@ -604,19 +654,65 @@ export function useSplitLinksSnapshot(): string {
+         })),
+       };
+     });
++    // A group can hold other groups and no thread of its own.
++    for (const groupId of new Set(parents.values()))
++      if (!ids.has(groupId))
++        links.push({
++          groupId,
++          ...parentOf(groupId),
++          order: orders[groupId] ?? [],
++          shown: false,
++          sets: [],
++          members: [],
++        });
+     return JSON.stringify(links);
+   });
+ }
+ 
+-function storeSplitGroups(groups: readonly SplitLayout[]) {
++/** The groups with `kept` as the nesting says, without those that are none. */
++function settleSplitGroups(
++  groups: readonly SplitLayout[],
++  nesting: SplitNesting,
++): readonly SplitLayout[] {
++  const parents = splitParents(
++    nesting,
++    groups.map((group) => group.groupId!),
++  );
++  const nested = new Set([...parents.keys(), ...parents.values()]);
++  return groups.flatMap((group) => {
++    const kept = nested.has(group.groupId!);
++    if (kept === (group.kept === true)) return isSplitGroup(group) ? [group] : [];
++    const { kept: _kept, ...rest } = group;
++    const next: SplitLayout = kept ? { ...rest, kept } : rest;
++    return isSplitGroup(next) ? [next] : [];
++  });
++}
++
++const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
++
++function storeSplitGroups(next: readonly SplitLayout[], nestingNext = readSplitNesting()) {
++  // A group that goes can leave the one around it with nothing, so this settles twice.
++  let groups = next;
++  let nesting = nestingNext;
++  for (let round = 0; round < 2; round += 1) {
++    nesting = pruneSplitNesting(
++      nesting,
++      groups.map((group) => group.groupId!),
++    );
++    groups = settleSplitGroups(groups, nesting);
++  }
+   liveGroups = groups;
+   try {
+     setLocalStorageItem(groupsStorageKey, groups, groupsSchema);
+   } catch {
+     // As below: the groups still work until the window closes.
+   }
+-  const order = orderSplitGroups(groups, readSplitOrder());
+-  if (JSON.stringify(order) !== JSON.stringify(readSplitOrder())) storeSplitOrder(order);
++  if (!sameJson(nesting, readSplitNesting())) {
++    liveNesting = nesting;
++    writeLocalStorageValue(nestingStorageKey, nesting, NO_NESTING, splitNestingSchema);
++  }
++  const order = orderSplitGroups(groups, readSplitOrder(), nesting);
++  if (!sameJson(order, readSplitOrder())) storeSplitOrder(order);
+ }
+ 
+ export function saveSplitLayout(layout: SplitLayout) {
+@@ -636,7 +732,7 @@ function removeFromSplitGroups(key: string) {
+   storeSplitGroups(
+     readSplitGroups().flatMap((group) => {
+       const rest = removeSplitMember(group, key);
+-      return splitMembers(rest).length > 1 ? [rest] : [];
++      return isSplitGroup(rest) ? [rest] : [];
+     }),
+   );
+   for (const listener of layoutListeners) listener();
+@@ -733,6 +829,7 @@ export function joinSplitGroup(
+       ...withoutSplitGroup(layout),
+       orientation: layout.orientation,
+       groupId: group.groupId,
++      ...(group.kept ? { kept: group.kept } : {}),
+       ...(closed ? { closed } : {}),
+       panes: [
+         {
+@@ -888,9 +985,19 @@ export interface SplitJoin {
+   readonly target: Extract<ThreadRouteTarget, { kind: "server" }>;
+ }
+ 
++/** The saved groups, with `groupId` among them also while it only holds other groups. */
++function withSplitHolder(groupId: string): readonly SplitLayout[] {
++  const groups = readSplitGroups();
++  const ids = groups.map((group) => group.groupId!);
++  const holders = new Set(splitParents(readSplitNesting(), ids).values());
++  return ids.includes(groupId) || !holders.has(groupId)
++    ? groups
++    : [...groups, { ...emptySplitLayout, groupId, kept: true }];
++}
++
+ /** Moves a thread into a saved group, out of the one it was in. */
+ export function joinSavedSplitGroup(groupId: string, threadRef: ScopedThreadRef) {
+-  const groups = readSplitGroups();
++  const groups = withSplitHolder(groupId);
+   const saved = groups.find((group) => group.groupId === groupId);
+   if (!saved) return;
+   const target = { kind: "server", threadRef } as const;
+@@ -906,21 +1013,41 @@ export const SPLIT_GROUPS_EVENT = "t3code:split-groups";
+ 
+ /** Moves a thread and the panels beside it into another saved group. */
+ export function moveSavedSplitSet(groupId: string, key: string) {
+-  const groups = readSplitGroups();
++  const groups = withSplitHolder(groupId);
+   const next = moveSplitSet(groups, groupId, key);
+   if (next !== groups) replaceSplitGroups(next);
+ }
+ 
+ /** Saves groups that changed somewhere other than in the panels on screen. */
+-export function replaceSplitGroups(next: readonly SplitLayout[]) {
+-  storeSplitGroups(next);
++export function replaceSplitGroups(next: readonly SplitLayout[], nesting?: SplitNesting) {
++  storeSplitGroups(next, nesting);
+   // The workspace saves what is on screen, so it has to follow.
+   window.dispatchEvent(
+-    new CustomEvent<readonly SplitLayout[]>(SPLIT_GROUPS_EVENT, { detail: next }),
++    new CustomEvent<readonly SplitLayout[]>(SPLIT_GROUPS_EVENT, { detail: readSplitGroups() }),
+   );
+   for (const listener of layoutListeners) listener();
+ }
+ 
++/**
++ * Puts a whole group inside another one, whose threads and groups then list as `order`. With null it
++ * goes back to the top level. `name` is what the outer group is called, for when it has no thread
++ * left to say so.
++ */
++export function moveSplitGroup(
++  groupId: string,
++  parent: { readonly groupId: string; readonly order: readonly string[]; name?: string } | null,
++) {
++  const nesting = nestSplitGroup(readSplitNesting(), groupId, parent?.groupId ?? null);
++  if (parent) {
++    const named =
++      parent.name === undefined
++        ? nesting
++        : { ...nesting, [parent.groupId]: { ...nesting[parent.groupId], name: parent.name } };
++    storeSplitOrder({ ...readSplitOrder(), [parent.groupId]: parent.order });
++    replaceSplitGroups(readSplitGroups(), named);
++  } else replaceSplitGroups(readSplitGroups(), nesting);
++}
++
+ export const SPLIT_NEW_THREAD_EVENT = "t3code:split-new-thread";
+ const SPLIT_NEW_THREAD_DRAG_TYPE = "application/x-t3code-new-split-thread";
+ 
+diff --git a/scripts/scenarios/split-groups.e2e.ts b/scripts/scenarios/split-groups.e2e.ts
+index 316c71a4642..86feda18971 100644
+--- a/scripts/scenarios/split-groups.e2e.ts
++++ b/scripts/scenarios/split-groups.e2e.ts
+@@ -140,7 +140,9 @@ test(
+         );
+         const rowColors = ids.map((id) =>
+           document
+-            .querySelector<HTMLElement>(`[data-thread-item$=":${id}"] > span[style]`)!
++            .querySelector<HTMLElement>(
++              `[data-thread-item$=":${id}"] > span[style*="--split-color"]`,
++            )!
+             .style.getPropertyValue("--split-color"),
+         );
+         const outlines = [
+diff --git a/scripts/scenarios/split-nested-groups.e2e.ts b/scripts/scenarios/split-nested-groups.e2e.ts
+new file mode 100644
+index 00000000000..2f200a61cac
+--- /dev/null
++++ b/scripts/scenarios/split-nested-groups.e2e.ts
+@@ -0,0 +1,257 @@
++/// <reference lib="dom" />
++import { CommandId, ThreadId, type ThreadGroup } from "@t3tools/contracts";
++import { expect } from "e2e";
++import * as Effect from "effect/Effect";
++
++import { T3_HOME } from "../e2e.config.ts";
++import { rpcClient, runPromise, test, WEB } from "./t3.ts";
++
++test(
++  "Whole groups move past and into each other in the sidebar",
++  WEB,
++  async ({ app, browser, screen, t3 }) => {
++    const call = <A>(
++      use: (client: Effect.Success<ReturnType<typeof rpcClient>>) => Effect.Effect<A, unknown>,
++    ) =>
++      runPromise(
++        rpcClient(T3_HOME, app.baseUrl ?? "").pipe(
++          Effect.flatMap(use),
++          Effect.scoped,
++          Effect.orDie,
++        ),
++      );
++    const project = await t3.project("Nested project");
++    const names = ["Lead", "Ada", "Ben", "Cleo", "Dan", "Eve", "Loner"];
++    const ids = new Map<string, string>();
++    for (const title of names) {
++      const { threadId } = await t3.thread({
++        project,
++        title,
++        messages: [`${title} history`],
++        model: "showcase",
++      });
++      ids.set(title, threadId);
++    }
++    await call((client) =>
++      client["server.updateSettings"]({ patch: { threadGroupsEnabled: true } }),
++    );
++    const group = (title: string, value: ThreadGroup) =>
++      call((client) =>
++        client["orchestration.dispatchCommand"]({
++          type: "thread.group.set",
++          commandId: CommandId.make(`nested-${title}`),
++          threadId: ThreadId.make(ids.get(title)!),
++          group: value,
++        }),
++      );
++    try {
++      await browser.setViewport({ width: 1440, height: 1000 });
++      await t3.open("/settings/labs");
++      await screen.getByRole("button", "I understand", { exact: true }).click();
++      await screen.getByRole("switch", "Split Workspace", { exact: true }).click();
++      await t3.open({ threadId: ids.get("Loner")! });
++      await screen.getByRole("button", "Collapse all threads", { exact: true }).click();
++      for (const [title, id, name] of [
++        ["Lead", "big", "Big"],
++        ["Ada", "big", "Big"],
++        ["Ben", "small", "Small"],
++        ["Cleo", "small", "Small"],
++        ["Dan", "solo", "Solo"],
++        ["Eve", "solo", "Solo"],
++      ] as const)
++        await group(title, { id, name });
++
++      // The sidebar as an outline: "Big(Lead Small(Ben Cleo) Ada) Loner". Folded groups end in "-".
++      const outline = () =>
++        browser.evaluate(
++          (known) => {
++            const nameOf = new Map(known.map(([name, id]) => [id, name]));
++            let open: string[] = [];
++            let text = "";
++            const list = [...document.querySelectorAll<HTMLElement>("li[data-thread-item]")];
++            const label = (row: HTMLElement, id: string) =>
++              row
++                .querySelector(`[data-sidebar-row="split:${id}"] .truncate`)
++                ?.textContent?.trim() ?? "?";
++            for (const row of list) {
++              const path = row.dataset.splitPath?.split(" ") ?? [];
++              while (open.length > 0 && path[open.length - 1] !== open.at(-1)) {
++                open = open.slice(0, -1);
++                text = `${text.trimEnd()}) `;
++              }
++              const folded = row.dataset.splitBlock;
++              for (const id of path.slice(open.length)) {
++                if (id === folded) {
++                  text += `${label(row, id)}- `;
++                  continue;
++                }
++                text += `${label(row, id)}(`;
++                open = [...open, id];
++              }
++              const key = row.dataset.threadItem!;
++              if (!folded) text += `${nameOf.get(key.slice(key.indexOf(":") + 1)) ?? "?"} `;
++            }
++            return text.trimEnd() + ")".repeat(open.length);
++          },
++          [...ids],
++        );
++      const settle = () =>
++        browser.evaluate(async () => {
++          const moving = document
++            .getAnimations()
++            .filter((item) => item.effect?.getComputedTiming().iterations !== Infinity);
++          await Promise.allSettled(moving.map((item) => item.finished));
++          return null;
++        });
++      // A folding group fades out over the line that takes its place.
++      const click = async (selector: string) => {
++        await settle();
++        await expect(browser.locator(selector)).toHaveCount(1);
++        await browser.locator(selector).click();
++      };
++      const rectOf = (selector: string) =>
++        browser.evaluate((target) => {
++          const box = document.querySelector(target)!.getBoundingClientRect();
++          return { x: box.left + box.width / 2, top: box.top, bottom: box.bottom };
++        }, selector);
++      const header = (id: string) => `[data-sidebar-row="split:${id}"]`;
++      const row = (title: string) => `[data-sidebar-row$=":${ids.get(title)}"]`;
++      const drag = async (from: string, to: () => Promise<number>, shot?: string) => {
++        await settle();
++        const start = await rectOf(from);
++        const y = (start.top + start.bottom) / 2;
++        await browser.mouse.move(start.x, y);
++        await browser.mouse.down();
++        await browser.mouse.move(start.x, y + 8);
++        for (let step = 1; step <= 14; step += 1) {
++          const end = await to();
++          await browser.mouse.move(start.x, y + (end - y) * Math.min(1, step / 11));
++        }
++        if (shot) await app.screenshot(shot);
++        await browser.mouse.up();
++        await settle();
++      };
++      const middleOf = (selector: string) => async () => {
++        const { top, bottom } = await rectOf(selector);
++        return (top + bottom) / 2;
++      };
++
++      await expect.poll(outline).toContain("Solo(");
++      await expect.poll(outline).toContain("Big(");
++      await expect.poll(outline).toContain("Small(");
++      const order = async () =>
++        [...(await outline()).matchAll(/(Big|Small|Solo)/g)].map(([name]) => name);
++      const first = await order();
++      const slugs = { Big: "big", Small: "small", Solo: "solo" } as Record<string, string>;
++      const [top, , last] = first as [string, string, string];
++
++      // The last group goes above the first, and it lasts across a reload.
++      await drag(
++        header(slugs[last]!),
++        async () => (await rectOf(header(slugs[top]!))).top + 5,
++        "nested-groups-reorder",
++      );
++      const moved = [last, ...first.filter((name) => name !== last)];
++      await expect.poll(order).toEqual(moved);
++      await browser.reload();
++      await expect.poll(order).toEqual(moved);
++      // And back down below the others.
++      await drag(header(slugs[last]!), async () => {
++        const rows = await browser.evaluate((id) => {
++          const inside = [
++            ...document.querySelectorAll<HTMLElement>(`li[data-split-path~="${id}"]`),
++          ];
++          return inside.at(-1)!.getBoundingClientRect().bottom;
++        }, slugs[first[1]!]!);
++        return rows - 5;
++      });
++      await expect.poll(order).toEqual(first);
++      // Folding still works with a plain click, and a folded group moves the same way.
++      await click(header(slugs[last]!));
++      await expect.poll(outline).toContain(`${last}-`);
++      await drag(header(slugs[last]!), async () => (await rectOf(header(slugs[top]!))).top + 5);
++      await expect.poll(order).toEqual(moved);
++      await click(header(slugs[last]!));
++      await expect.poll(outline).toContain(`${last}(`);
++
++      // Into another group, between its two threads.
++      const lower = await browser.evaluate(
++        ([lead, ada]) => {
++          const at = (id: string) =>
++            document.querySelector(`[data-sidebar-row$=":${id}"]`)!.getBoundingClientRect().top;
++          return at(lead!) > at(ada!) ? "Lead" : "Ada";
++        },
++        [ids.get("Lead")!, ids.get("Ada")!],
++      );
++      const upper = lower === "Lead" ? "Ada" : "Lead";
++      await drag(
++        header("small"),
++        async () => (await rectOf(row(lower))).top + 2,
++        "nested-groups-drag-in",
++      );
++      const inside = new RegExp(`Big\\(${upper} Small\\((Ben Cleo|Cleo Ben)\\) ${lower}\\)`);
++      await expect.poll(outline).toMatch(inside);
++      await app.screenshot("nested-groups-inside");
++      await browser.reload();
++      await expect.poll(outline).toMatch(inside);
++
++      // One more level down, then fold the middle one and the outer one.
++      await drag(header("solo"), middleOf(row("Ben")), "nested-groups-drag-deeper");
++      await expect.poll(outline).toMatch(/Big\(\w+ Small\([^)]*Solo\(\w+ \w+\)[^)]*\) \w+\)/);
++      await browser.emulateMedia({ colorScheme: "dark" });
++      await app.screenshot("nested-groups-three-levels");
++      await click(header("small"));
++      await expect.poll(outline).toMatch(/Big\(\w+ Small- \w+\)/);
++      await app.screenshot("nested-groups-folded");
++      await click(header("big"));
++      await expect.poll(outline).toMatch(/^(Loner )?Big-( Loner)?$/);
++      await click(header("big"));
++      await click(header("small"));
++      await browser.emulateMedia({ colorScheme: "light" });
++
++      // A thread sorts past the inner group, and joins it when dropped on it.
++      await drag(
++        row(upper),
++        async () => (await rectOf(row(lower))).bottom - 4,
++        "nested-groups-sort",
++      );
++      await expect.poll(outline).toMatch(/Big\(Small\(.*\) \w+ \w+\)/);
++      await drag(row("Loner"), middleOf(row("Cleo")), "nested-groups-thread-in");
++      await expect.poll(outline).toMatch(/Small\([^]*Loner/);
++      await expect.poll(outline).not.toMatch(/\) Loner$/);
++
++      // Out again: the innermost group to the top level.
++      await drag(header("solo"), async () => (await rectOf(header("big"))).top + 3);
++      await expect.poll(outline).toMatch(/^Solo\(\w+ \w+\) Big\(/);
++
++      // A new group inside a group, from a thread's menu.
++      await browser.evaluate((target) => {
++        const element = document.querySelector(target)!;
++        const box = element.getBoundingClientRect();
++        element.dispatchEvent(
++          new MouseEvent("contextmenu", {
++            bubbles: true,
++            cancelable: true,
++            button: 2,
++            clientX: box.left + box.width / 2,
++            clientY: box.top + box.height / 2,
++          }),
++        );
++        return null;
++      }, row("Dan"));
++      await screen.getByRole("menuitem", "New group inside this one…", { exact: true }).click();
++      const field = screen.getByRole("textbox", "Group name", { exact: true });
++      await field.fill("Tiny");
++      await app.screenshot("nested-groups-new-dialog");
++      await field.press("Enter");
++      await expect.poll(outline).toMatch(/^Solo\((Tiny\(Dan\) Eve|Eve Tiny\(Dan\))\)/);
++      await browser.reload();
++      await expect.poll(outline).toMatch(/^Solo\((Tiny\(Dan\) Eve|Eve Tiny\(Dan\))\)/);
++      await app.screenshot("nested-groups-new");
++    } finally {
++      await call((client) =>
++        client["server.updateSettings"]({ patch: { threadGroupsEnabled: false } }),
++      );
++    }
++  },
++);
